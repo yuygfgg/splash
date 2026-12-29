@@ -2163,9 +2163,21 @@ in sequence and reuse the same scratch. An update to any dense FFN
 projection keeps the dense FFNs on the GPU. Other adapters leave the
 [Neural Engine split](#neural-engine-prefill) available.
 
-For a [supported shared expert](models.md#lora-adapters), only layers
-with an update run an additional dense FFN. It uses the same projection
-code as a dense model and reuses the combine destination for its output.
+For a [Tinker expert adapter](models.md#lora-adapters), the loader
+packs the shared expert after the routed experts. The GPU computes the
+routed gate and up `A x` once per token. It retains the rank vectors in
+the combine destination across both passes of a streamed layer. The
+gate and up FP32 sums fit in the BF16 expert output buffer because the
+hidden size is four times the expert width. The activation kernel adds
+the two selected B products before SwiGLU. The down pass can then reuse
+the same buffer. For the down correction, the GPU sums the weighted
+`A[e] x[e]` vectors before it multiplies by the common B. The shared
+expert has a separate vector and B. The combine kernel adds both
+corrections before it rounds the result to BF16.
+
+For a layer with only a shared expert update, Splash runs an additional
+dense FFN. It uses the dense projection code and reuses the combine
+destination for its output.
 Before combining experts, `lora_shared_output` replaces the original
 shared rows at the positions assigned by routing. The standard combine
 then applies the scalar gate exactly once. This repeats the base shared

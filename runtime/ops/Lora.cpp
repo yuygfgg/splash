@@ -50,9 +50,8 @@ void addUpdate(metal::CommandGraph &graph, const Linear &linear, const LinearBuf
   const auto &y = buffers.output;
   const auto &t = buffers.scratch.loraDown;
   const ProjectionLora &update = p.lora;
-  const auto &segments = p.blocks().segments;
-  if (!update || update.segments.size() != segments.size() || !rows)
-    throw std::invalid_argument("a LoRA update holds one segment per segment of its projection");
+  if (!update || update.segments.empty() || !rows)
+    throw std::invalid_argument("a LoRA update needs rows and at least one segment");
   if (epilogue != LinearEpilogue::None && epilogue != LinearEpilogue::Residual &&
       epilogue != LinearEpilogue::UpWithGate)
     throw std::invalid_argument("a LoRA tile runs a plain, residual or up-with-gate epilogue");
@@ -72,19 +71,23 @@ void addUpdate(metal::CommandGraph &graph, const Linear &linear, const LinearBuf
                                             destination);
   // Consecutive segments share a dispatch; one without a correction binds another buffer, which no tile reads.
   constexpr size_t kDispatchSegments = std::extent_v<decltype(LoraTileParams::cols)>;
-  for (size_t first = 0; segments.size() > first; first += kDispatchSegments) {
-    const size_t count = std::min(kDispatchSegments, segments.size() - first);
-    LoraTileParams params{rows, p.outputSize, {0, 0, 0}, segments[first].columnOffset,
+  uint32_t column = 0;
+  for (size_t first = 0; update.segments.size() > first; first += kDispatchSegments) {
+    const size_t count = std::min(kDispatchSegments, update.segments.size() - first);
+    LoraTileParams params{rows, p.outputSize, {0, 0, 0}, column,
                           GgufLora{update.rank, update.values(), 0, {0, 0, 0}}};
     std::array<metal::MetalBuffer, kDispatchSegments> b{};
     uint32_t columnTiles = 0;
     for (size_t k = 0; k < count; ++k) {
-      const QuantizedSegment &s = segments[first + k];
       const ProjectionLora::Segment &segment = update.segments[first + k];
-      params.cols[k] = s.outputSize;
-      columnTiles += (s.outputSize + GGUF_STAGED_COLUMNS - 1) / GGUF_STAGED_COLUMNS;
+      const uint32_t width = segment.columns;
+      if (!width || width > p.outputSize - column || (segment.b && segment.slot >= update.slots))
+        throw std::invalid_argument("invalid LoRA segment width or rank slot");
+      params.cols[k] = width;
+      column += width;
+      columnTiles += (width + GGUF_STAGED_COLUMNS - 1) / GGUF_STAGED_COLUMNS;
       if (!segment.b) continue;
-      requireB(segment.b, s.outputSize, update.rank);
+      requireB(segment.b, width, update.rank);
       params.lora.flags |= 1u << k;
       params.lora.t_offset[k] = segment.slot * update.rank;
       b[k] = segment.b;

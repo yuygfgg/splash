@@ -1431,9 +1431,7 @@ LoraAdapterLayout describeLoraAdapter(NSDictionary *config) {
           for (id parameter in (NSArray *)parameters)
             if ([parameter isKindOfClass:[NSString class]]) list += (list.empty() ? "" : ", ") + std::string([parameter UTF8String]);
         named += " (" + (list.empty() ? std::string("parameters") : list) +
-                 ": LoRA of routed experts, which Splash runs none of; it applies lm_head and the decoder layers' "
-                 "self_attn q_proj, k_proj, v_proj, o_proj and gate_proj, linear_attn in_proj_qkv, in_proj_z, "
-                 "in_proj_b, in_proj_a and out_proj, mlp gate_proj, up_proj and down_proj, and mlp.shared_expert's)";
+                 ": use a module export with paired LoRA A and B weights)";
       }
       variants += (variants.empty() ? "" : ", ") + named;
     }

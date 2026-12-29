@@ -76,10 +76,10 @@ template <uint Count> struct moe_mma_formats {
 // tile's follow its live rows (moe_expert_slab.h), so a partial tile's padding rows are the next tile's. One pointer a
 // lane and 32-bit offsets that every lane shares: with a 64-bit address an element beside the 32 live sums, the store
 // and not the K loop set the 32-row down pass's registers, and an M1 Pro's core held 7 of its threadgroups, not 10.
-template <uint FM, class Value>
-inline void moe_mma_store(thread float2 (&acc)[FN][FM], sgmatrix::Lane l, uint live, device bfloat *out, uint stride,
+template <uint FM, class Out, class Value>
+inline void moe_mma_store(thread float2 (&acc)[FN][FM], sgmatrix::Lane l, uint live, device Out *out, uint stride,
                           Value value) {
-  device bfloat *first = out + (l.fn * stride + l.fm);
+  device Out *first = out + (l.fn * stride + l.fm);
 #pragma unroll
   for (uint r = 0; r < FM; ++r)
 #pragma unroll
@@ -435,7 +435,7 @@ template [[host_name("moe_expert_gguf_mma_m32_down_s0")]] kernel MoeExpertGgufMm
 // lanes. IQ2_XXS and IQ2_S gate and up run column_dot on their own simdgroups, which beat their pair at pooled routing
 // (a verify's rows sharing their experts) on an M2 Max; their decode layer runs 8 to 32 rows 16-19% faster at random
 // routing and 1-4% at pooled than on the 8-row MMA. Other tiles run the MMAs that hold their live rows.
-template <ushort Rows, ushort Tables, uint Shared, bool Softcap = false, uint Routes = 0>
+template <ushort Rows, ushort Tables, uint Shared, bool Softcap = false, uint Routes = 0, bool Raw = false>
 kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
                                         device const MoeTileDescriptor *tiles [[buffer(1)]],
                                         device const uint *tile_count [[buffer(2)]], device uchar *gsw0 [[buffer(3)]],
@@ -493,7 +493,7 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
     if constexpr (Softcap) return bfloat(SoftcappedSwiglu<4, 25>::value(u, float(g)));
     return bfloat(u * splash_silu(float(g)));
   };
-  if (gate_column && up_column) {
+  if (!Raw && gate_column && up_column) {
     // As many simdgroups as the two passes' column tiles run: the even threadgroup's two take the odd one's columns
     // (N is a multiple of the passes' 64 columns, so every odd threadgroup has an even one).
     if (group.x % 2) return;
@@ -523,6 +523,10 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
   threadgroup half *my = stage + simd_group * kSimdgroupStage;
   const sgmatrix::Lane l = sgmatrix::lane_map(simd_lane);
   static_assert(Rows * kColumns * sizeof(bfloat) <= kSimdgroupStage * sizeof(half), "the gate fits a stage");
+  // An adapted layer keeps both products in the down pass's output space.
+  // Its correction kernel adds the two deltas before rounding and applying SwiGLU.
+  device float *products = reinterpret_cast<device float *>(output) + (2 * out + uint(up) * N);
+  const auto scaled = [&](float v, uint, uint) { return v * scale; };
   // The up's output of an element of moe_mma_store, with the gate parked at the same row and column.
   const auto gated = [&](float v, uint row, uint column) {
     return product(v * scale, gate[l.fn * kColumns + l.fm + (row * kColumns + column)]);
@@ -532,6 +536,12 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
     float sums[GGUF_COLUMN_ROWS];
     const uint first = origin + part * kSplitWidth;
     moe_mma_split_column<Rows, 4>(s.format, row_input, tile.rows, K, s, first, simd_lane, table, sums);
+    if constexpr (Raw) {
+      if (simd_lane < kSplitWidth)
+        for (uint row = 0; row < tile.rows; ++row)
+          products[2 * row * N + first + simd_lane] = sums[row] * scale;
+      return;
+    }
     if (!up && simd_lane < kSplitWidth)
       for (uint row = 0; row < tile.rows; ++row) gate[row * kColumns + simd_lane] = bfloat(sums[row] * scale);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -565,6 +575,14 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
                                               acc);
       });
     }
+    if constexpr (Raw) {
+      if (on_dot)
+        for (uint row = 0; row < tile.rows; ++row)
+          products[2 * row * N + origin + simd_lane] = sums[row] * scale;
+      else
+        moe_mma_store(acc, l, tile.rows, products + origin, 2 * N, scaled);
+      return;
+    }
     if (!up) {
       if (on_dot)
         for (uint row = 0; row < tile.rows; ++row) gate[row * kColumns + simd_lane] = bfloat(sums[row] * scale);
@@ -590,6 +608,10 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
       accumulate<decltype(f), FM, Rows == 8>(inputs, s.w0, s.w1, s.meta, K, origin, my, table, simd_lane, 0, K / kStep,
                                              acc);
     });
+    if constexpr (Raw) {
+      moe_mma_store(acc, l, tile.rows, products + origin, 2 * N, scaled);
+      return;
+    }
     if (!up) elements(acc, l, [&](uint row, uint column, float v) { gate[row * kColumns + column] = bfloat(v * scale); });
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (up) {
@@ -613,6 +635,14 @@ using MoeExpertGgufMmaGateUpKernel = void(device bfloat *, device const MoeTileD
       moe_expert_gguf_mma_gate_up<R, 1, 2>;                                                                     \
   template [[host_name("moe_expert_gguf_mma_m" #R "_gate_up_mixed_s2")]] kernel MoeExpertGgufMmaGateUpKernel   \
       moe_expert_gguf_mma_gate_up<R, 2, 2>;
+#define MOE_MMA_PRODUCTS(R)                                                                                   \
+  template [[host_name("moe_expert_gguf_mma_m" #R "_gate_up_products")]] kernel MoeExpertGgufMmaGateUpKernel \
+      moe_expert_gguf_mma_gate_up<R, 1, 1, false, 0, true>;                                                  \
+  template [[host_name("moe_expert_gguf_mma_m" #R "_gate_up_mixed_products")]] kernel MoeExpertGgufMmaGateUpKernel \
+      moe_expert_gguf_mma_gate_up<R, 2, 1, false, 0, true>;
+MOE_MMA_PRODUCTS(8)
+MOE_MMA_PRODUCTS(32)
+#undef MOE_MMA_PRODUCTS
 MOE_MMA_GATE_UP(8)
 MOE_MMA_GATE_UP(32)
 #undef MOE_MMA_GATE_UP

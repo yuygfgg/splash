@@ -147,7 +147,7 @@ Projection Projection::rows(const metal::MetalBackend &backend, std::initializer
       update.segments.push_back({lora.segments.front().b
                                      ? view(lora.segments.front().b, uint64_t{lora.rank} * sizeof(uint16_t), range)
                                      : metal::MetalBuffer{},
-                                 lora.segments.front().slot});
+                                 lora.segments.front().slot, range.count});
   }
   Projection result(columns, inputSize, std::move(weights));
   result.destination = destination;

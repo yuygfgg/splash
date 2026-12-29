@@ -2410,9 +2410,9 @@ void testLoraAdapter(const std::filesystem::path &fixtures) {
                 dense, with(R"("modules_to_save":null,)",
                             R"("modules_to_save":null,"target_parameters":["mlp.experts.gate_up_proj","mlp.experts.down_proj"],)")));
           },
-          "the LoRA adapter sets target_parameters (mlp.experts.gate_up_proj, mlp.experts.down_proj: LoRA of routed "
-          "experts, which Splash runs none of; it applies lm_head and the decoder layers' self_attn q_proj",
-          "an adapter of routed experts was accepted");
+          "the LoRA adapter sets target_parameters (mlp.experts.gate_up_proj, mlp.experts.down_proj: "
+          "use a module export with paired LoRA A and B weights)",
+          "a parameter adapter was accepted");
   rejects([&] { static_cast<void>(inspect(dense, with(R"("peft_type":"LORA")", R"("peft_type":"LOHA")"))); },
           "is not a PEFT LoRA", "an adapter of another kind was accepted");
   for (const std::string_view rank : {R"("r":0,)", R"("r":257,)", R"("r":1.5,)"})

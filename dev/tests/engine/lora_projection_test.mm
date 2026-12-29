@@ -129,6 +129,8 @@ Update attach(MetalBackend &backend, Projection &p, uint32_t rank, const std::ve
   std::vector<float> stacked;
   for (size_t index = 0; index < segments.size(); ++index) {
     update.b.emplace_back();
+    auto &segment = lora.segments[index];
+    segment.columns = segments[index].outputSize;
     if (!updated[index]) continue;
     // A of a magnitude that leaves t near one at dense inputs of a thousand values.
     update.a.push_back(bf16Values(uint64_t{rank} * p.inputSize, 0.1f));
@@ -139,7 +141,8 @@ Update attach(MetalBackend &backend, Projection &p, uint32_t rank, const std::ve
         std::fill_n(update.b.back().begin() + uint64_t{n} * rank + live, rank - live, 0.0f);
     }
     stacked.insert(stacked.end(), update.a.back().begin(), update.a.back().end());
-    lora.segments[index] = {bf16Buffer(backend, update.b.back()), lora.slots++};
+    segment.b = bf16Buffer(backend, update.b.back());
+    segment.slot = lora.slots++;
   }
   lora.a = QuantizedSegment::rows(GGUF_FMT_BF16, lora.slots * rank, p.inputSize, bf16Buffer(backend, stacked));
   p.lora = std::move(lora);

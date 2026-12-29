@@ -6,6 +6,9 @@
 #include <stdint.h>
 #endif
 
+// Tinker expert factors occupy one 32-wide tile. Shorter ranks have zero padding.
+#define MOE_LORA_RANK 32u
+
 struct GgufLora {
   uint32_t rank;         // a multiple of GGUF_STAGED_STEP
   uint32_t t_stride;     // values of a row of t = A x

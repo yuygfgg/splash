@@ -58,12 +58,3 @@ template [[host_name("lora_tile_a")]] kernel LoraTileKernel<bfloat> lora_tile<Ep
 template [[host_name("lora_tile_a_f32")]] kernel LoraTileKernel<float> lora_tile<EpNone, float>;
 template [[host_name("lora_tile_r")]] kernel LoraTileKernel<bfloat> lora_tile<EpResidual, bfloat>;
 template [[host_name("lora_tile_g")]] kernel LoraTileKernel<bfloat> lora_tile<EpUpWithGate, bfloat>;
-
-// The shared expert's row is the last route of each input row; its grouped position varies by batch.
-kernel void lora_shared_output(device const uint4 *rows [[buffer(0)]], device const uint *route_rows [[buffer(1)]],
-                               device uint4 *grouped [[buffer(2)]], constant MoeCombineParams &p [[buffer(3)]],
-                               uint2 pos [[thread_position_in_grid]]) {
-  const uint dst = route_rows[(pos.y + 1) * p.routes_per_row - 1];
-  const uint stride = p.hidden_size / 8;
-  grouped[ulong(dst) * stride + pos.x] = rows[ulong(pos.y) * stride + pos.x];
-}

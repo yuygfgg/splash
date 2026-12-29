@@ -76,6 +76,7 @@ struct MoeShape final {
   uint32_t upSoftcap = 0;
   // In at least one layer.
   bool trellisExperts = false;
+  bool expertLora = false;
 
   [[nodiscard]] constexpr bool valid() const noexcept {
     // The intermediate width fills 64-column tiles.
@@ -168,6 +169,16 @@ struct MoeBuffers;
 class MoePlan;
 class MoeExpertStream;
 
+// Tinker shares the gate and up A across routed experts, and the down B.
+// The last expert is the shared expert. It has its own A and B on all three projections.
+struct MoeLora final {
+  metal::MetalBuffer gateUpA; // [2, 2, rank, hidden], routed then shared, gate then up
+  metal::MetalBuffer gateUpB; // [experts + 1, 2, intermediate, rank]
+  metal::MetalBuffer downA;   // [experts + 1, rank, intermediate]
+  metal::MetalBuffer downB;   // [rank, hidden, 2]
+  [[nodiscard]] explicit operator bool() const noexcept { return bool(gateUpA); }
+};
+
 // One sparse block's weights, which the loaded model owns.
 struct BlockMoeWeights final {
   QuantizedSegment router;           // [experts][hidden]
@@ -192,6 +203,7 @@ struct BlockMoeWeights final {
   bool sharedLora = false;
   // Both halves of an oQh gate_up_proj share the input transform.
   bool fusedTrellisGateUp = false;
+  MoeLora lora = {};
   [[nodiscard]] bool loads() const;
 };
 // Whether a block's passes take int8 rows, the down pass only after the gate/up pass.

@@ -1,5 +1,6 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/activation.h"
+#include "metal/kernels/common/sgmatrix.h"
 #include "metal/kernels/common/lane_table.h"
 #include "metal/kernels/common/moe_expert_slab.h"
 #include "metal/kernels/common/short_convolution_row.h"
@@ -472,4 +473,107 @@ kernel void moe_combine_convolution(
                                       back(3), p.divisor);
   const ulong i = ulong(packed) * p.channels + c;
   output[i] = bfloat((p.residual ? residual[i] : 0.0f) + y);
+}
+
+// The shared expert's row is the last route of each input row; its grouped position varies by batch.
+kernel void lora_shared_output(device const uint4 *rows [[buffer(0)]], device const uint *route_rows [[buffer(1)]],
+                               device uint4 *grouped [[buffer(2)]], constant MoeCombineParams &p [[buffer(3)]],
+                               uint2 pos [[thread_position_in_grid]]) {
+  const uint dst = route_rows[(pos.y + 1) * p.routes_per_row - 1];
+  const uint stride = p.hidden_size / 8;
+  grouped[ulong(dst) * stride + pos.x] = rows[ulong(pos.y) * stride + pos.x];
+}
+
+
+// Each simdgroup corrects 32 columns of one expert tile. Load A x by token,
+// not by route. Only B depends on the selected expert within a routed block.
+kernel void lora_moe_activate(device const float *products [[buffer(0)]],
+                              device const bfloat *t [[buffer(1)]], device const bfloat *b [[buffer(2)]],
+                              device const MoeTileDescriptor *tiles [[buffer(3)]], device const uint *count [[buffer(4)]],
+                              device const uint *routes [[buffer(5)]], device bfloat *output [[buffer(6)]],
+                              constant MoeGgufGateUpParams &p [[buffer(7)]],
+                              uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  const uint index = moe_first_tile(count, p.tiles) + group.y;
+  const uint width = p.output_size, first = group.x * 32;
+  // A split gate/up grid has more groups than correction tiles.
+  if (index >= moe_end_tile(count, p.tiles) || first >= width) return;
+  const MoeTileDescriptor tile = tiles[index];
+  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+  constexpr uint rank = MOE_LORA_RANK;
+  const uint kind = tile.expert == p.experts;
+  for (uint base = 0; base < tile.rows; base += 8) {
+    const uint row = tile.first_row + base + l.fn;
+    const uint last = tile.first_row + tile.rows - 1;
+    const uint r0 = routes[min(row, last)] / p.routes_per_row;
+    const uint r1 = routes[min(row + 1, last)] / p.routes_per_row;
+    float2 sums[2][4] = {};
+#pragma unroll
+    for (uint side = 0; side < 2; ++side) {
+      const uint offset = (2 * kind + side) * rank + l.fm;
+      device const bfloat *w = b + ((2 * tile.expert + side) * width + first + l.fm) * rank + l.fn;
+#pragma unroll
+      for (uint k = 0; k < rank; k += 8) {
+        const float2 x(t[4 * rank * r0 + offset + k], t[4 * rank * r1 + offset + k]);
+#pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+          device const bfloat *a = w + 8 * j * rank + k;
+          sgmatrix::mma_acc<float>(sums[side][j], float2(a[0], a[1]), x);
+        }
+      }
+    }
+#pragma unroll
+    for (uint e = 0; e < 2; ++e) {
+      if (row + e > last) continue;
+#pragma unroll
+      for (uint j = 0; j < 4; ++j) {
+        const uint c = first + l.fm + 8 * j, at = 2 * (row + e) * width + c;
+        const bfloat gate = bfloat(products[at] + sums[0][j][e]);
+        const bfloat up = bfloat(products[at + width] + sums[1][j][e]);
+        output[(row + e) * width + c] = bfloat(splash_silu(float(gate)) * float(up));
+      }
+    }
+  }
+}
+
+// B is common to the routed down projections. Reduce the weighted rank vectors
+// before multiplying by B, with a separate vector for the shared expert.
+kernel void lora_moe_reduce(device const bfloat4 *inter [[buffer(0)]], device const bfloat4 *a [[buffer(1)]],
+                            device const uint *selected [[buffer(2)]], device const uint *route_rows [[buffer(3)]],
+                            device const float *weights [[buffer(4)]], device float2 *t [[buffer(5)]],
+                            constant MoeGatherParams &p [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]], uint slot [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float partial[32];
+  const uint route = group.y * p.routes_per_row + slot;
+  const uint row = route_rows[route], quads = p.input_size / 4;
+  float sum = 0;
+  if (row != ~0u) {
+    device const bfloat4 *x = inter + row * quads;
+    device const bfloat4 *w = a + (selected[route] * MOE_LORA_RANK + group.x) * quads;
+    for (uint i = lane; i < quads; i += 32) sum += dot(float4(w[i]), float4(x[i]));
+  }
+  const float value = simd_sum(sum);
+  if (!lane) partial[slot] = value * weights[route];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!slot && !lane) {
+    const uint shared = p.routes_per_row - 1;
+    float routed = 0;
+    for (uint i = 0; i < shared; ++i) routed += partial[i];
+    t[group.y * MOE_LORA_RANK + group.x] = float2(routed, partial[shared]);
+  }
+}
+
+// Add the correction to the FP32 route sum before its final BF16 store.
+kernel void lora_moe_combine(device const bfloat *output [[buffer(0)]], device const uint *rows [[buffer(1)]],
+                             device const float *weights [[buffer(2)]], device const bfloat *residual [[buffer(3)]],
+                             device bfloat *y [[buffer(4)]], device const float2 *t [[buffer(5)]],
+                             device const bfloat2 *b [[buffer(6)]], constant MoeCombineParams &p [[buffer(7)]],
+                             uint2 pos [[thread_position_in_grid]]) {
+  const uint row = pos.y, c = pos.x;
+  float2 delta = 0;
+#pragma unroll
+  for (uint i = 0; i < MOE_LORA_RANK; ++i) {
+    delta += t[row * MOE_LORA_RANK + i] * float2(b[i * p.hidden_size + c]);
+  }
+  const float base = moe_combine_value(output, rows, weights, residual, p, row, c);
+  y[row * p.hidden_size + c] = bfloat(base + delta.x + delta.y);
 }

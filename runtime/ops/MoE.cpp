@@ -3,6 +3,7 @@
 #include "metal/GgufRepackPipelines.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
+#include "metal/abi/Lora.h"
 #include "metal/abi/MoE.h"
 #include "metal/abi/TrellisMoe.h"
 #include "ops/BufferExtent.hpp"
@@ -44,6 +45,17 @@ void validate(const BlockMoeWeights &weights, MoeShape shape) {
   if (shape.selectionBias)
     requireBytes(weights.selectionBias, uint64_t{shape.experts} * sizeof(float), "MoE selection bias");
   requireBytes(weights.expertScales, uint64_t{3} * shape.experts * sizeof(float), "MoE expert scales");
+  if (weights.lora) {
+    if (!shape.expertLora || shape.sharedSlices != 1 || shape.routesPerToken() > 32 || hidden != 4ull * intermediate ||
+        weights.sharedLora || shape.gateSoftcap || shape.trellisExperts)
+      throw std::invalid_argument("incompatible MoE LoRA routing or projection sizes");
+    const uint64_t h = uint64_t{hidden} * MOE_LORA_RANK * sizeof(uint16_t);
+    const uint64_t e = uint64_t{shape.experts + 1} * intermediate * MOE_LORA_RANK * sizeof(uint16_t);
+    requireBytes(weights.lora.gateUpA, 4 * h, "MoE LoRA gate/up A");
+    requireBytes(weights.lora.gateUpB, 2 * e, "MoE LoRA gate/up B");
+    requireBytes(weights.lora.downA, e, "MoE LoRA down A");
+    requireBytes(weights.lora.downB, 2 * h, "MoE LoRA down B");
+  }
   if (!weights.slots) throw std::invalid_argument("MoE routed experts have no slots");
   requireBytes(weights.slotTable, uint64_t{shape.experts} * sizeof(uint32_t), "MoE slot table");
   if (weights.stream)
@@ -228,11 +240,19 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   } else if (mma) {
     // Without a shared expert the grouped routes of rows read in place take the first shared plane's slot.
     const bool routed8 = readsRouted8(plan, weights) && range == MOE_TILES_ALL;
-    graph.add(kernel + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation + (routed8 ? "_routed8" : ""),
+    // All routes of a token share the two routed A products. Keep these and the
+    // shared expert's pair in the combine destination across both streamed passes.
+    if (weights.lora && range != MOE_TILES_LOADED) {
+      constexpr uint32_t width = 4 * MOE_LORA_RANK;
+      const auto a = QuantizedSegment::rows(GGUF_FMT_BF16, width, hidden, weights.lora.gateUpA);
+      addGgufFloat(graph, buffers.input, a, buffers.output, plan.rows(), width, 0, FloatOutput::BFloat16, {});
+    }
+    const std::string suffix = weights.lora ? "_products" : routed8 ? "_routed8" : "";
+    graph.add(kernel + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation + suffix,
               {routed8 ? buffers.input : scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
                routed8 ? scratch.groupedRoutes : gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
                up.shared.plane0, up.shared.plane1Slot(), up.shared.meta,
-               scratch.expertIntermediate, slots, weights.expertScales},
+               weights.lora ? scratch.expertOutput : scratch.expertIntermediate, slots, weights.expertScales},
               gateUpParams, {group.gate_up_columns, tiles, 1}, gateUpGrid, {GGUF_STAGED_THREADS, 1, 1});
   } else {
     graph.add(kernel + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation,
@@ -245,6 +265,13 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   graph.specialize({{MOE_CONSTANT_FORMAT0, gateUpFormats[0]}, {MOE_CONSTANT_FORMAT1, gateUpFormats[1]},
                     {MOE_CONSTANT_FORMAT2, gateUpFormats[2]}, {MOE_CONSTANT_FORMAT3, gateUpFormats[3]}});
   graph.addresses(weights.chunks.planes());
+  if (weights.lora) {
+    // The down pass will overwrite only this range of products after SwiGLU consumes it.
+    graph.add("lora_moe_activate",
+              {scratch.expertOutput, buffers.output, weights.lora.gateUpB, scratch.tileDescriptors,
+               scratch.tileCount, scratch.groupedRoutes, scratch.expertIntermediate},
+              gateUpParams, {group.gate_up_columns, tiles, 1}, gateUpGrid, {32, 1, 1});
+  }
   metal::BufferList downBuffers{scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount,
                                 down.shared.plane0, down.shared.plane1Slot(), down.shared.meta,
                                 scratch.expertOutput, slots, weights.expertScales};
@@ -266,6 +293,8 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
 
 MoePlan::MoePlan(MoeShape shape, uint32_t rows, MoeConfig config)
     : shape_(shape), rows_(rows), config_(config) {
+  if (shape.expertLora && config.ggufTile != MoeGgufTile::Mma)
+    throw std::invalid_argument("adapted experts require the MMA gate/up products");
   if (config.int8Passes && !config.matrixTile)
     throw std::invalid_argument("invalid MoE int8 passes: a plan without the matrix tile");
   if (config.ggufTile == MoeGgufTile::Mma &&
@@ -400,6 +429,22 @@ void MoE::addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   const MoeCombineParams params{plan.rows(), shape.hiddenSize, shape.routesPerToken(),
                                 buffers.residual ? 1u : 0u};
   const metal::MetalBuffer &residual = buffers.residual ? buffers.residual : scratch.expertOutput;
+  if (weights.lora) {
+    if (convolution) throw std::invalid_argument("adapted experts do not use a convolution");
+    // The gather has finished. Reuse its rows for the two FP32 rank vectors per token.
+    const auto &t = scratch.groupedInput;
+    requireBytes(t, uint64_t{plan.rows()} * 2 * MOE_LORA_RANK * sizeof(float), "MoE LoRA down vectors");
+    graph.add("lora_moe_reduce",
+              {scratch.expertIntermediate, weights.lora.downA, scratch.selectedExperts, scratch.routeRows,
+               scratch.routingWeights, t},
+              MoeGatherParams{shape.expertIntermediateSize, shape.routesPerToken()},
+              {MOE_LORA_RANK, plan.rows(), 1}, {32 * shape.routesPerToken(), 1, 1});
+    graph.add("lora_moe_combine",
+              {scratch.expertOutput, scratch.routeRows, scratch.routingWeights, residual, buffers.output, t,
+               weights.lora.downB},
+              params, {shape.hiddenSize / 128, plan.rows(), 1}, {128, 1, 1});
+    return;
+  }
   if (convolution) {
     MoE::addCombineConvolution(
         graph, {scratch.expertOutput, scratch.routeRows, scratch.routingWeights, residual, params},

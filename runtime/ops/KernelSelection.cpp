@@ -459,6 +459,12 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   const uint64_t routes = uint64_t{rows} * shape.expertsPerToken;
   MoeConfig config;
   config.router = selectFloatPlan(calibration, rows, shape.experts, routerFormat, shape.hiddenSize);
+  // The adapted gate/up pass writes its two FP32 products before SwiGLU on the MMA tile.
+  if (shape.expertLora) {
+    config.expertTile = routes <= shape.experts ? MoeExpertTile::M8 : MoeExpertTile::M32;
+    config.ggufTile = MoeGgufTile::Mma;
+    return config;
+  }
   if (calibration.matmulLanes == MatmulLanes::Quads && !shape.trellisExperts) {
     config.expertTile = MoeExpertTile::M32;
     config.matrixTile = true;

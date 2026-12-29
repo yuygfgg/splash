@@ -169,11 +169,13 @@ struct ProjectionLora final {
     // bf16 rows [the segment's outputSize][rank]; empty for no update.
     metal::MetalBuffer b;
     uint32_t slot = 0;
+    // Number of output columns, including those without a correction.
+    uint32_t columns = 0;
   };
   uint32_t rank = 0;
   uint32_t slots = 0;
   QuantizedSegment a;
-  // One per segment of the projection.
+  // In output order. A split QKV uses three segments in place of the first.
   std::vector<Segment> segments;
   [[nodiscard]] explicit operator bool() const noexcept { return rank != 0; }
   // The values of a row of t.

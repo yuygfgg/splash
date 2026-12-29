@@ -1,5 +1,5 @@
 // Apple7/8's kernel of lora.metal's lora_tile: the same tile, bindings and
-// epilogues on fp32 simdgroup matrices, a simdgroup per 32 rows x 64 columns.
+// epilogues on fp32 simdgroup matrices, a simdgroup per 8 to 32 rows x 32 columns.
 // The bf16 operands widen exactly; the reduction order differs from MPP.
 #pragma clang fp reassociate(off)
 #include "metal/abi/Gguf.h"
@@ -8,7 +8,7 @@
 #include "metal/kernels/common/gguf_tile.h"
 #include "metal/kernels/common/sgmatrix.h"
 
-constant constexpr uint kRowBlocks = 4, kColumnBlocks = GGUF_STAGED_COLUMNS / 8;
+constant constexpr uint kColumnBlocks = GGUF_STAGED_COLUMNS / 8;
 
 __attribute__((always_inline)) inline float lora_widen(bfloat v) {
   return as_type<float>(uint(as_type<ushort>(v)) << 16);
@@ -31,43 +31,52 @@ kernel void lora_tile_mma(device const float *sums [[buffer(0)]], device const b
   }
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
   // C^T = B t^T: a lane holds output column 8 i + fm of rows 8 j + fn and the next.
-  const uint column0 = local * GGUF_STAGED_COLUMNS + l.fm, row0 = tile.y * kRowBlocks * 8 + l.fn;
-  float2 acc[kColumnBlocks][kRowBlocks];
+  const uint column0 = local * GGUF_STAGED_COLUMNS + l.fm, row0 = tile.y * 32 + l.fn;
+  // A decode step often fills only one 8-row fragment. All lanes of the
+  // simdgroup take the same path, including those past the last live row.
+  const auto apply = [&](auto blocks) {
+    constexpr uint kRowBlocks = decltype(blocks)::value;
+    float2 acc[kColumnBlocks][kRowBlocks];
 #pragma unroll
-  for (uint i = 0; i < kColumnBlocks; ++i)
+    for (uint i = 0; i < kColumnBlocks; ++i)
 #pragma unroll
-    for (uint j = 0; j < kRowBlocks; ++j) acc[i][j] = float2(0.0f);
-  if (p.lora.flags & (1u << s)) {
-    const uint rank = p.lora.rank;
-    device const bfloat *x = t + ulong(row0) * p.lora.t_stride + p.lora.t_offset[s] + l.fm;
-    device const bfloat *w = (s == 0 ? b0 : s == 1 ? b1 : b2) + ulong(column0) * rank + l.fn;
-    for (uint k = 0; k < rank; k += 8) {
-      float2 values[kRowBlocks];
+      for (uint j = 0; j < kRowBlocks; ++j) acc[i][j] = float2(0.0f);
+    if (p.lora.flags & (1u << s)) {
+      const uint rank = p.lora.rank;
+      device const bfloat *x = t + ulong(row0) * p.lora.t_stride + p.lora.t_offset[s] + l.fm;
+      device const bfloat *w = (s == 0 ? b0 : s == 1 ? b1 : b2) + ulong(column0) * rank + l.fn;
+      for (uint k = 0; k < rank; k += 8) {
+        float2 values[kRowBlocks];
 #pragma unroll
-      for (uint j = 0; j < kRowBlocks; ++j) {
-        device const bfloat *row = x + ulong(8 * j) * p.lora.t_stride + k;
-        values[j] = float2(lora_widen(row[0]), lora_widen(row[p.lora.t_stride]));
-      }
+        for (uint j = 0; j < kRowBlocks; ++j) {
+          device const bfloat *row = x + ulong(8 * j) * p.lora.t_stride + k;
+          values[j] = float2(lora_widen(row[0]), lora_widen(row[p.lora.t_stride]));
+        }
 #pragma unroll
-      for (uint i = 0; i < kColumnBlocks; ++i) {
-        device const bfloat *weights = w + ulong(8 * i) * rank + k;
-        const float2 a(lora_widen(weights[0]), lora_widen(weights[1]));
+        for (uint i = 0; i < kColumnBlocks; ++i) {
+          device const bfloat *weights = w + ulong(8 * i) * rank + k;
+          const float2 a(lora_widen(weights[0]), lora_widen(weights[1]));
 #pragma unroll
-        for (uint j = 0; j < kRowBlocks; ++j) sgmatrix::mma_acc<float>(acc[i][j], a, values[j]);
+          for (uint j = 0; j < kRowBlocks; ++j) sgmatrix::mma_acc<float>(acc[i][j], a, values[j]);
+        }
       }
     }
-  }
 #pragma unroll
-  for (uint i = 0; i < kColumnBlocks; ++i)
+    for (uint i = 0; i < kColumnBlocks; ++i)
 #pragma unroll
-    for (uint j = 0; j < kRowBlocks; ++j)
+      for (uint j = 0; j < kRowBlocks; ++j)
 #pragma unroll
-      for (uint e = 0; e < 2; ++e) {
-        const uint row = row0 + 8 * j + e, c = column0 + 8 * i;
-        if (row >= p.rows || c >= p.cols[s]) continue;
-        const ulong at = ulong(row) * p.row_stride + column + c;
-        y[at] = gguf_epilogue<Ep, Out>(sums[at] + acc[i][j][e], aux, at);
-      }
+        for (uint e = 0; e < 2; ++e) {
+          const uint row = row0 + 8 * j + e, c = column0 + 8 * i;
+          if (row >= p.rows || c >= p.cols[s]) continue;
+          const ulong at = ulong(row) * p.row_stride + column + c;
+          y[at] = gguf_epilogue<Ep, Out>(sums[at] + acc[i][j][e], aux, at);
+        }
+  };
+  const uint live = p.rows - tile.y * 32;
+  if (live <= 8) apply(integral_constant<uint, 1>{});
+  else if (live <= 16) apply(integral_constant<uint, 2>{});
+  else apply(integral_constant<uint, 4>{});
 }
 template <class Out>
 using LoraTileMmaKernel = void(device const float *, device const bfloat *, device const bfloat *,

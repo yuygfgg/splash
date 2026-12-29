@@ -2,11 +2,13 @@
 
 #include "Bfloat16.hpp"
 #include "metal/abi/Gguf.h"
+#include "metal/abi/Lora.h"
 #include "model/GgufImage.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 #include "model/WeightStore.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <charconv>
 #include <cmath>
@@ -21,20 +23,27 @@ namespace {
 
 // In the order of an attention's packed input: q, its gates where they are a module, k, v.
 enum class Module : uint32_t { Query, AttentionGate, Key, Value, AttentionOutput, Gate, Up, Down, GdnQkv, GdnZ,
-                               GdnOut, SharedGate, SharedUp, SharedDown, GdnBeta, GdnAlpha, LmHead };
+                               GdnOut, SharedGate, SharedUp, SharedDown, GdnBeta, GdnAlpha,
+                               GdnQuery, GdnKey, GdnValue, ExpertGate, ExpertUp, ExpertDown, LmHead };
 constexpr std::string_view kModuleNames[] = {"self_attn.q_proj",       "self_attn.gate_proj",     "self_attn.k_proj",
                                              "self_attn.v_proj",       "self_attn.o_proj",        "mlp.gate_proj",
                                              "mlp.up_proj",            "mlp.down_proj",
                                              "linear_attn.in_proj_qkv", "linear_attn.in_proj_z",
                                              "linear_attn.out_proj",   "mlp.shared_expert.gate_proj",
                                              "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj",
-                                             "linear_attn.in_proj_b",  "linear_attn.in_proj_a"};
+                                             "linear_attn.in_proj_b",  "linear_attn.in_proj_a",
+                                             "linear_attn.in_proj_q", "linear_attn.in_proj_k", "linear_attn.in_proj_v",
+                                             "mlp.experts.w1", "mlp.experts.w3", "mlp.experts.w2"};
 constexpr uint32_t kModuleCount = sizeof(kModuleNames) / sizeof(kModuleNames[0]);
 static_assert(kModuleCount == uint32_t(Module::LmHead));
 constexpr std::string_view kA = ".lora_A.weight", kB = ".lora_B.weight";
 // PEFT saves a module of the model's name "<name>" as "base_model.model.<name>".
 constexpr std::string_view kPeftPrefix = "base_model.model.";
 constexpr uint64_t kAlignment = 64;
+
+bool routed(Module module) {
+  return module == Module::ExpertGate || module == Module::ExpertUp || module == Module::ExpertDown;
+}
 
 struct ModuleTensors final {
   std::string name;
@@ -43,7 +52,7 @@ struct ModuleTensors final {
   float scale = 0.0f;
 };
 // By layer and module.
-using Modules = std::map<std::pair<uint32_t, uint32_t>, ModuleTensors>;
+using Modules = std::map<std::pair<uint32_t, Module>, ModuleTensors>;
 
 // Whole steps of the staged tile; the rows past the adapter's own are zeros.
 constexpr uint32_t paddedRank(uint32_t rank) {
@@ -90,7 +99,7 @@ std::optional<Value> patternValue(const std::map<std::string, Value> &pattern, c
 }
 
 std::string appliedModules() {
-  std::string text = "lm_head";
+  std::string text = "lm_head, model.unembed_tokens";
   for (const std::string_view module : kModuleNames) text += ", " + std::string(module);
   return text;
 }
@@ -144,7 +153,7 @@ Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterL
     const std::string_view stem = name.substr(0, name.size() - kA.size());
     // Complete decoder paths only: a vision tower's or a prediction head's modules must not match.
     const std::string peftName(stem.starts_with(kPeftPrefix) ? stem.substr(kPeftPrefix.size()) : stem);
-    const bool lmHead = peftName == "lm_head";
+    const bool lmHead = peftName == "lm_head" || peftName == "model.unembed_tokens";
     std::string_view path = peftName;
     if (path.starts_with("model.language_model.")) path.remove_prefix(sizeof("model.language_model.") - 1);
     else if (path.starts_with("model.")) path.remove_prefix(sizeof("model.") - 1);
@@ -174,11 +183,12 @@ Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterL
     if (!std::isfinite(scale) || scale <= 0.0f)
       throw WeightStoreError("LoRA adapter module's scale is not a positive finite float: " + std::string(name));
     const SourceTensor &tensor = checkpoint.require(name);
-    if (tensor.shape.size() != 2 || tensor.shape[isA ? 0 : 1] != rank ||
+    const size_t dimensions = routed(module) ? 3 : 2;
+    if (tensor.shape.size() != dimensions || tensor.shape[dimensions - (isA ? 2 : 1)] != rank ||
         (tensor.dtype != "F32" && tensor.dtype != "F16" && tensor.dtype != "BF16"))
       throw WeightStoreError("LoRA adapter tensor is not a float matrix of its module's rank " + std::to_string(rank) +
                              ": " + std::string(name));
-    ModuleTensors &tensors = modules[{layer, static_cast<uint32_t>(module)}];
+    ModuleTensors &tensors = modules[{layer, module}];
     const SourceTensor *&slot = isA ? tensors.a : tensors.b;
     if (slot)
       throw WeightStoreError("LoRA adapter holds duplicate " + std::string(isA ? "A" : "B") + " tensor for layer " +
@@ -199,14 +209,13 @@ Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterL
     if (!tensors.a || !tensors.b)
       throw WeightStoreError("LoRA adapter module has no " + std::string(tensors.a ? "B" : "A") + ": layer " +
                              std::to_string(key.first) + " " +
-                             std::string(moduleName(static_cast<Module>(key.second))));
+                             std::string(moduleName(key.second)));
   if (modules.empty()) throw WeightStoreError("LoRA adapter holds no modules");
   return modules;
 }
 
-bool sharedModule(uint32_t module) {
-  return module == uint32_t(Module::SharedGate) || module == uint32_t(Module::SharedUp) ||
-         module == uint32_t(Module::SharedDown);
+bool sharedModule(Module module) {
+  return module == Module::SharedGate || module == Module::SharedUp || module == Module::SharedDown;
 }
 
 enum class Target : uint32_t { AttentionInput, AttentionOutput, Gate, Up, Down, GdnInput, GdnOutput, SharedGate,
@@ -230,12 +239,18 @@ Place place(Module module) {
   case Module::Up: return {Target::Up, 0, &L::up};
   case Module::Down: return {Target::Down, 0, &L::down};
   case Module::GdnQkv: return {Target::GdnInput, 0, &L::gdnQkv};
-  case Module::GdnZ: return {Target::GdnInput, 1, &L::gdnZ};
-  case Module::GdnBeta: return {Target::GdnInput, 2, &L::gdnBeta};
-  case Module::GdnAlpha: return {Target::GdnInput, 2, &L::gdnAlpha};
+  case Module::GdnQuery: return {Target::GdnInput, 0, &L::gdnQuery};
+  case Module::GdnKey: return {Target::GdnInput, 1, &L::gdnKey};
+  case Module::GdnValue: return {Target::GdnInput, 2, &L::gdnValue};
+  case Module::GdnZ: return {Target::GdnInput, 3, &L::gdnZ};
+  case Module::GdnBeta: return {Target::GdnInput, 4, &L::gdnBeta};
+  case Module::GdnAlpha: return {Target::GdnInput, 4, &L::gdnAlpha};
   case Module::GdnOut: return {Target::GdnOutput, 0, &L::gdnOutput};
+  case Module::ExpertGate:
   case Module::SharedGate: return {Target::SharedGate, 0, &L::sharedGate};
+  case Module::ExpertUp:
   case Module::SharedUp: return {Target::SharedUp, 0, &L::sharedUp};
+  case Module::ExpertDown:
   case Module::SharedDown: return {Target::SharedDown, 0, &L::sharedDown};
   case Module::LmHead: return {Target::Head, 0, nullptr};
   }
@@ -265,6 +280,7 @@ struct UpdatePlan final {
   Target target = Target::Head;
   uint32_t inputs = 0;
   std::vector<SlotPlan> slots;
+  std::array<uint32_t, 3> splitQkv{};
   [[nodiscard]] uint32_t rank() const noexcept {
     uint32_t largest = 0;
     for (const SlotPlan &slot : slots) largest = std::max(largest, slot.rank());
@@ -277,29 +293,87 @@ std::string label(uint32_t layer, Module module) {
                                   : "layer " + std::to_string(layer) + " " + std::string(moduleName(module));
 }
 
+struct ExpertPlan final {
+  uint32_t experts = 0, hidden = 0, intermediate = 0;
+  std::map<Module, ModuleTensors> modules;
+
+  void add(Module module, const ModuleTensors &tensors) {
+    const bool down = place(module).target == Target::SharedDown;
+    const auto &a = tensors.a->shape, &b = tensors.b->shape;
+    if (tensors.rank > MOE_LORA_RANK)
+      throw WeightStoreError("LoRA expert rank exceeds 32: " + tensors.name);
+    if (a.back() != (down ? intermediate : hidden) || b[b.size() - 2] != (down ? hidden : intermediate) ||
+        (routed(module) && (a.front() != (down ? experts : 1) || b.front() != (down ? 1 : experts))))
+      throw WeightStoreError("LoRA expert factors do not match the broadcast layout: " + tensors.name);
+    modules.emplace(module, tensors);
+  }
+
+  [[nodiscard]] uint64_t bytes() const {
+    return (6ull * hidden + 3ull * (experts + 1) * intermediate) * MOE_LORA_RANK * sizeof(uint16_t);
+  }
+};
+
+struct AdapterPlan final {
+  std::vector<UpdatePlan> projections;
+  std::map<uint32_t, ExpertPlan> experts;
+};
+
 // The projections are in the order of their first module, which fixes the buffer's layout and so
 // the fingerprint.
-std::vector<UpdatePlan> planUpdates(const Modules &modules, const LoraTargetShapes &shapes) {
-  std::vector<UpdatePlan> plans;
+AdapterPlan planUpdates(const Modules &modules, LoraTargetShapes shapes) {
+  AdapterPlan plans;
+  // A layer uses either a fused QKV or independent Q, K and V updates. Keep each
+  // factor at its own rank, without storing a block-diagonal B full of zeros.
   for (const auto &[key, tensors] : modules) {
-    const auto [layer, moduleId] = key;
-    const Module module = static_cast<Module>(moduleId);
+    const auto [layer, module] = key;
+    if (layer >= shapes.layers.size()) {
+      if (routed(module)) throw WeightStoreError("LoRA adapter names an unknown layer: " + label(layer, module));
+      continue;
+    }
+    auto &s = shapes.layers[layer];
+    if (module == Module::GdnQuery || module == Module::GdnKey || module == Module::GdnValue) {
+      if (modules.contains({layer, Module::GdnQkv}))
+        throw WeightStoreError("LoRA adapter mixes fused and split GDN projections at layer " + std::to_string(layer));
+      if (s.gdnQkv.rows > s.gdnZ.rows) {
+        const uint32_t keys = s.gdnQkv.rows - s.gdnZ.rows;
+        if (keys % (2 * GGUF_STAGED_COLUMNS) || s.gdnZ.rows % GGUF_STAGED_COLUMNS)
+          throw WeightStoreError("LoRA split GDN projections need whole column tiles");
+        s.gdnQuery = s.gdnKey = {keys / 2, s.gdnQkv.inputs};
+        s.gdnValue = s.gdnZ;
+        s.gdnQkv = {};
+      }
+    }
+    if (routed(module)) {
+      if (!s.experts || !s.sharedGate.rows || s.sharedGate.inputs != 4ull * s.sharedGate.rows ||
+          s.sharedGate != s.sharedUp || s.sharedDown != LoraSegment{s.sharedGate.inputs, s.sharedGate.rows})
+        throw WeightStoreError("LoRA adapter needs one shared expert with intermediate width equal to hidden / 4: " +
+                               label(layer, module));
+      plans.experts.try_emplace(layer, ExpertPlan{s.experts, s.sharedGate.inputs, s.sharedGate.rows, {}});
+    }
+  }
+  for (const auto &[key, tensors] : modules) {
+    const auto [layer, module] = key;
     const std::string where = label(layer, module);
     const Place at = place(module);
+    if (routed(module) || (sharedModule(module) && plans.experts.contains(layer))) {
+      plans.experts.at(layer).add(module, tensors);
+      continue;
+    }
     LoraSegment segment = shapes.head;
     // The slot's first row in the projection, the module's in the slot, and the slot's rows.
     uint32_t firstRow = 0, rowOffset = 0, sharedRows = segment.rows;
     if (module != Module::LmHead) {
-      if (sharedModule(moduleId) && (layer >= shapes.layers.size() || !(shapes.layers[layer].*at.shape).rows))
+      if (sharedModule(module) && (layer >= shapes.layers.size() || !(shapes.layers[layer].*at.shape).rows))
         throw WeightStoreError("LoRA adapter module updates a shared expert the model takes no update of: " + where);
       segment = layer < shapes.layers.size() ? shapes.layers[layer].*at.shape : LoraSegment{};
       sharedRows = 0;
       for (uint32_t id = 0; segment.rows && id < kModuleCount; ++id) {
+        if (routed(static_cast<Module>(id))) continue;
         const Place other = place(static_cast<Module>(id));
         if (other.target != at.target || other.slot > at.slot) continue;
         const uint32_t rows = (shapes.layers[layer].*other.shape).rows;
         (other.slot < at.slot ? firstRow : sharedRows) += rows;
-        if (other.slot == at.slot && id < moduleId) rowOffset += rows;
+        if (other.slot == at.slot && static_cast<Module>(id) < module) rowOffset += rows;
       }
     }
     if (!segment.rows)
@@ -312,9 +386,15 @@ std::vector<UpdatePlan> planUpdates(const Modules &modules, const LoraTargetShap
       throw WeightStoreError("LoRA adapter module does not match its projection of " + std::to_string(segment.rows) +
                              " x " + std::to_string(segment.inputs) + ": " + where);
     const uint32_t planLayer = module == Module::LmHead ? 0 : layer;
-    auto of = std::find_if(plans.begin(), plans.end(),
+    auto of = std::find_if(plans.projections.begin(), plans.projections.end(),
                            [&](const UpdatePlan &p) { return p.layer == planLayer && p.target == at.target; });
-    if (of == plans.end()) of = plans.insert(plans.end(), {planLayer, at.target, segment.inputs, {}});
+    if (of == plans.projections.end()) {
+      of = plans.projections.insert(of, {planLayer, at.target, segment.inputs, {}});
+      if (at.target == Target::GdnInput) {
+        const auto &s = shapes.layers[layer];
+        of->splitQkv = {s.gdnQuery.rows, s.gdnKey.rows, s.gdnValue.rows};
+      }
+    }
     auto slot = std::find_if(of->slots.begin(), of->slots.end(), [&](const SlotPlan &s) { return s.slot == at.slot; });
     if (slot == of->slots.end()) slot = of->slots.insert(of->slots.end(), {at.slot, firstRow, slotRows, {}});
     const uint32_t rankOffset = slot->rank();
@@ -323,24 +403,25 @@ std::vector<UpdatePlan> planUpdates(const Modules &modules, const LoraTargetShap
   return plans;
 }
 
-uint64_t adapterBytes(const std::vector<UpdatePlan> &plans) {
+uint64_t adapterBytes(const AdapterPlan &plans) {
   uint64_t bytes = 0;
-  for (const UpdatePlan &plan : plans) {
+  for (const UpdatePlan &plan : plans.projections) {
     const uint32_t rank = plan.rank();
     bytes += aligned(plan.slots.size() * uint64_t{rank} * plan.inputs * sizeof(uint16_t));
     for (const SlotPlan &slot : plan.slots) bytes += aligned(uint64_t{slot.rows} * rank * sizeof(uint16_t));
   }
+  for (const auto &[layer, plan] : plans.experts) bytes += plan.bytes();
   return bytes;
 }
 
 std::vector<float> values(const SourceTensor &tensor) {
-  std::vector<uint8_t> bytes(tensor.bytes);
-  tensor.read(0, bytes);
-  const uint64_t count = tensor.shape[0] * tensor.shape[1];
+  const uint64_t count = tensor.bytes / (tensor.dtype == "F32" ? 4 : 2);
   std::vector<float> result(count);
   if (tensor.dtype == "F32") {
-    std::memcpy(result.data(), bytes.data(), bytes.size());
+    tensor.read(0, {reinterpret_cast<uint8_t *>(result.data()), tensor.bytes});
   } else {
+    std::vector<uint8_t> bytes(tensor.bytes);
+    tensor.read(0, bytes);
     const bool half = tensor.dtype == "F16";
     for (uint64_t i = 0; i < count; ++i) {
       uint16_t bits = 0;
@@ -361,6 +442,71 @@ uint16_t bf16(float value) {
   const uint32_t rounded = (bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16;
   if ((rounded & 0x7FFFu) >= 0x7F80u) return static_cast<uint16_t>((bits >> 16 & 0x8000u) | 0x7F7Fu);
   return static_cast<uint16_t>(rounded);
+}
+
+struct Factors final {
+  std::vector<float> a, b;
+  double aScale = 1, bScale = 1;
+};
+
+Factors loadFactors(const ModuleTensors &tensors, const std::string &name, std::string &modules) {
+  Factors pair{values(*tensors.a), values(*tensors.b)};
+  modules += name + ":" + std::to_string(tensors.rank) + ";";
+  // A large unused A x could overflow before its zero B. Hash the unused side too.
+  const bool zeroA = std::ranges::all_of(pair.a, [](float v) { return v == 0; });
+  double peak = 0;
+  for (float v : pair.b) peak = std::max(peak, std::abs(double(v)));
+  if (zeroA || !peak) {
+    const auto &other = zeroA ? pair.b : pair.a;
+    modules += zeroA ? "A0:" : "B0:";
+    modules += weightDigest({reinterpret_cast<const uint8_t *>(other.data()), other.size() * sizeof(float)});
+    return {};
+  }
+  // Put a power of two of the scale in A to keep B normalized.
+  int exponent = 0;
+  static_cast<void>(std::frexp(peak * tensors.scale, &exponent));
+  exponent = std::clamp(exponent, -120, 120);
+  pair.aScale = std::ldexp(1.0, exponent);
+  pair.bScale = std::ldexp(double(tensors.scale), -exponent);
+  return pair;
+}
+
+// Pack each broadcast matrix once. The shared expert follows the last routed expert.
+bool packExperts(const ExpertPlan &plan, uint32_t layer, ops::MoeLora &weights, std::string &modules) {
+  constexpr uint32_t rank = MOE_LORA_RANK;
+  bool active = false;
+  for (const auto &[module, tensors] : plan.modules) {
+    const Factors pair = loadFactors(tensors, label(layer, module), modules);
+    if (pair.a.empty()) continue;
+    active = true;
+    const bool shared = sharedModule(module);
+    const Target role = place(module).target;
+    const bool down = role == Target::SharedDown;
+    const uint32_t first = shared ? plan.experts : 0, count = shared ? 1 : plan.experts;
+    const uint32_t up = role == Target::SharedUp;
+    const uint32_t inputs = down ? plan.intermediate : plan.hidden;
+    const uint32_t outputs = down ? plan.hidden : plan.intermediate;
+    auto *a = static_cast<uint16_t *>((down ? weights.downA : weights.gateUpA).contents());
+    auto *b = static_cast<uint16_t *>((down ? weights.downB : weights.gateUpB).contents());
+    for (uint32_t e = 0; e < (down ? count : 1); ++e) {
+      const uint32_t slot = down ? first + e : 2 * shared + up;
+      uint16_t *dst = a + uint64_t{slot} * rank * inputs;
+      const float *src = pair.a.data() + uint64_t{e} * tensors.rank * inputs;
+      for (uint32_t j = 0; j < tensors.rank * inputs; ++j)
+        dst[j] = bf16(static_cast<float>(src[j] * pair.aScale));
+    }
+    for (uint32_t e = 0; e < (down ? 1 : count); ++e) {
+      const uint32_t slot = down ? shared : 2 * (first + e) + up;
+      const float *src = pair.b.data() + uint64_t{e} * outputs * tensors.rank;
+      // Adjacent combine lanes consume adjacent pairs of routed and shared B values.
+      for (uint32_t row = 0; row < outputs; ++row)
+        for (uint32_t j = 0; j < tensors.rank; ++j) {
+          const uint32_t at = down ? (j * outputs + row) * 2 + slot : (slot * outputs + row) * rank + j;
+          b[at] = bf16(static_cast<float>(src[row * tensors.rank + j] * pair.bScale));
+        }
+    }
+  }
+  return active;
 }
 
 // Moves each row's value heads from the grouped order, h = key head * heads per key + value head,
@@ -403,6 +549,7 @@ LoraTargetShapes loraTargetShapes(const QwenTargetDimensions &g, bool sharedExpe
       layer.gate = layer.up = {g.intermediateSize, hidden};
       layer.down = {hidden, g.intermediateSize};
     } else if (sharedExpert) {
+      layer.experts = g.experts;
       layer.sharedGate = layer.sharedUp = {g.expertIntermediateSize, hidden};
       layer.sharedDown = {hidden, g.expertIntermediateSize};
     }
@@ -462,6 +609,7 @@ LoraTargetShapes loraTargetShapes(std::span<const LoraLayerTargets> layers, cons
     layer.gdnOutput = of(targets.gdnOutput, 0);
     if (targets.moe && sharedExpert) {
       const ops::BlockMoeWeights &moe = *targets.moe;
+      layer.experts = moe.router.outputSize;
       layer.sharedGate = {moe.gate.shared.outputSize, moe.gate.shared.inputSize};
       layer.sharedUp = {moe.up.shared.outputSize, moe.up.shared.inputSize};
       layer.sharedDown = {moe.down.shared.outputSize, moe.down.shared.inputSize};
@@ -483,10 +631,10 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
   const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
   const SafetensorsCheckpoint checkpoint(directory);
   // loraAdapterBytes' checks again, against the projections as they loaded.
-  const std::vector<UpdatePlan> plans = planUpdates(
+  const AdapterPlan plans = planUpdates(
       indexModules(checkpoint, layout), loraTargetShapes(layers, weights.logitsProjection, sharedExpert, gdnHeads));
   // A GGUF's GDN writes its output in llama.cpp's tiled value-head order.
-  for (const UpdatePlan &plan : plans)
+  for (const UpdatePlan &plan : plans.projections)
     for (const SlotPlan &slot : plan.slots)
       for (const Part &part : slot.parts)
         if (part.module == Module::GdnOut && layers[part.layer].gdnOutputOrder == ops::GdnHeadOrder::Tiled &&
@@ -529,7 +677,7 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
     offset += aligned(size);
     return view;
   };
-  for (const UpdatePlan &plan : plans) {
+  for (const UpdatePlan &plan : plans.projections) {
     const uint32_t inputSize = plan.inputs, slots = static_cast<uint32_t>(plan.slots.size()), rank = plan.rank();
     ops::Projection *projection = nullptr;
     ops::ProjectionLora update;
@@ -549,26 +697,12 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
       for (const Part &part : slot.parts) {
         const ModuleTensors &tensors = part.tensors;
         const uint32_t moduleRank = tensors.rank, outputSize = static_cast<uint32_t>(tensors.b->shape[0]);
-        std::vector<float> a = values(*tensors.a), b = values(*tensors.b);
-        modules += label(part.layer, part.module) + ":" + std::to_string(moduleRank) + ";";
-        // Zero both sides of a zero update: a large unused A x could overflow before its zero B.
-        const bool zeroA = std::ranges::all_of(a, [](float v) { return v == 0; });
-        if (zeroA || std::ranges::all_of(b, [](float v) { return v == 0; })) {
-          const auto &other = zeroA ? b : a;
-          modules += zeroA ? "A0:" : "B0:";
-          modules += weightDigest({reinterpret_cast<const uint8_t *>(other.data()), other.size() * sizeof(float)});
-          continue;
-        }
+        Factors factors = loadFactors(tensors, label(part.layer, part.module), modules);
+        if (factors.a.empty()) continue;
         active = true;
+        auto &[a, b, aScale, bScale] = factors;
         if (part.module == Module::GdnOut && layers[part.layer].gdnOutputOrder == ops::GdnHeadOrder::Tiled)
           a = tiledColumns(a, moduleRank, gdnHeads);
-        // A power of two of the scale goes to A, to keep B normalized; its exponent is bounded.
-        double peak = 0.0;
-        for (const float value : b) peak = std::max(peak, std::abs(double(value) * double(tensors.scale)));
-        int exponent = 0;
-        static_cast<void>(std::frexp(peak, &exponent));
-        exponent = std::clamp(exponent, -120, 120);
-        const double bScale = std::ldexp(double(tensors.scale), -exponent), aScale = std::ldexp(1.0, exponent);
         for (uint64_t i = 0; i < uint64_t{moduleRank} * inputSize; ++i)
           aRows[uint64_t{part.rankOffset} * inputSize + i] = bf16(static_cast<float>(double(a[i]) * aScale));
         for (uint32_t row = 0; row < outputSize; ++row)
@@ -579,15 +713,23 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
       if (active) {
         if (!projection) {
           projection = &projectionOf(plan);
-          update.segments.resize(projection->blocks().segments.size());
+          for (const auto &segment : projection->blocks().segments) {
+            if (segment.columnOffset == 0 && plan.splitQkv[0]) {
+              for (uint32_t width : plan.splitQkv) update.segments.push_back({{}, 0, width});
+            } else {
+              update.segments.push_back({{}, 0, segment.outputSize});
+            }
+          }
         }
         // Each segment that begins in the slot's rows reads B from its own first row on.
-        const auto &segments = projection->blocks().segments;
-        for (size_t s = 0; s < segments.size(); ++s) {
-          const uint32_t row = segments[s].columnOffset;
+        uint32_t column = 0;
+        for (auto &segment : update.segments) {
+          const uint32_t row = column;
+          column += segment.columns;
           if (row < slot.firstRow || row - slot.firstRow >= slot.rows) continue;
           const uint64_t skip = (row - slot.firstRow) * rowBytes;
-          update.segments[s] = {skip ? backend.view(bView, skip, bView.sizeBytes() - skip) : bView, index};
+          segment.b = skip ? backend.view(bView, skip, bView.sizeBytes() - skip) : bView;
+          segment.slot = index;
         }
       }
     }
@@ -595,6 +737,12 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
     update.a = ops::QuantizedSegment::rows(GGUF_FMT_BF16, slots * rank, inputSize,
                                            backend.view(buffer, aOffset, slots * aBytes));
     projection->lora = std::move(update);
+  }
+  for (const auto &[layer, plan] : plans.experts) {
+    const uint64_t hidden = uint64_t{plan.hidden} * MOE_LORA_RANK * sizeof(uint16_t);
+    const uint64_t experts = uint64_t{plan.experts + 1} * plan.intermediate * MOE_LORA_RANK * sizeof(uint16_t);
+    ops::MoeLora packed{take(4 * hidden), take(2 * experts), take(experts), take(2 * hidden)};
+    if (packExperts(plan, layer, packed, modules)) layers[layer].moe->lora = std::move(packed);
   }
   weights.manifestFingerprintSha256 =
       weightDigest(weights.manifestFingerprintSha256 + " lora " + weightDigest(modules) + " " +

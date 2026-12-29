@@ -2,9 +2,11 @@
 // loader and run through the device's plans, for every weight format and module. "negative" checks the checks, with
 // references gone wrong that they must refuse.
 //
-//   lora-peft METALLIB [formats] [zero] [layers] [shared] [muse] [refusals] [plan] [negative] [NAME of a format...]
+//   lora-peft METALLIB [formats] [zero] [layers] [shared] [tinker] [muse] [refusals] [plan] [negative] [NAME of a format...]
 #include "GgufFormatReference.hpp"
 #include "LinearNumerics.hpp"
+#include "MoeFixture.hpp"
+#include "MoeStep.hpp"
 #include "SyntheticModels.hpp"
 #include "TestBuffers.hpp"
 #include "TestFiles.hpp"
@@ -1196,6 +1198,160 @@ void rejects(const fs::path &dir, const model::LoraAdapterLayout &layout, const 
   fail(what + ": accepted");
 }
 
+// Tinker exports one gate/up A and one down B across all routed experts.
+// Compare the original factors, not their packed GPU views, with the full MoE step.
+void tinker(MetalBackend &backend) {
+  constexpr uint32_t rank = 32, width = 256, experts = 8;
+  constexpr double scale = 0.5;
+  const test::TemporaryDirectory root("splash-lora-tinker");
+  const fs::path dir = root.path();
+  const MoeShape shape{.hiddenSize = kHidden, .experts = experts, .expertsPerToken = 3,
+                       .expertIntermediateSize = width, .expertLora = true};
+  auto fixture = moe_fixture::makeModel(backend, shape, {IQ4XS, IQ4XS, Q4K, Q4K, Q4K, Q4K}, rng);
+  auto layer = makeLayer(backend, Q4K, false);
+  auto layers = targets(*layer);
+  layers[1].moe = &fixture.weights;
+  const auto shapes = model::loraTargetShapes(layers, layer->weights.logitsProjection, true, kGdnHeads);
+  const auto module = [&](const std::string &name, uint32_t inputs, uint32_t outputs) {
+    return randomModule("model.layers.1." + name, inputs, outputs, rank, scale, 2.0, Dtype::BF16);
+  };
+  std::vector<Module> dense{module("linear_attn.in_proj_q", kHidden, 128),
+                            module("linear_attn.in_proj_k", kHidden, 128),
+                            module("linear_attn.in_proj_v", kHidden, 256),
+                            module("linear_attn.in_proj_z", kHidden, kGdnZ),
+                            randomModule("model.unembed_tokens", kHidden, kVocabulary, rank, scale, 2.0, Dtype::BF16)};
+  std::vector<RawTensor> raw;
+  std::array<std::array<Module, 3>, experts + 1> factors;
+  const std::string roles[] = {"w1", "w3", "w2"}, shared[] = {"gate_proj", "up_proj", "down_proj"};
+  for (uint32_t z = 0; z < 3; ++z) {
+    const bool down = z == 2;
+    const uint32_t inputs = down ? width : kHidden, outputs = down ? kHidden : width;
+    const std::string name = "mlp.experts." + roles[z];
+    RawTensor a{pefted("model.layers.1." + name) + ".lora_A.weight", "F32", {down ? experts : 1, rank, inputs}, {}};
+    RawTensor b{pefted("model.layers.1." + name) + ".lora_B.weight", "F32", {down ? 1 : experts, outputs, rank}, {}};
+    for (uint32_t e = 0; e < experts; ++e) {
+      Module &m = factors[e][z];
+      m = module(name, inputs, outputs);
+      if (down || !e) for (float v : m.a) appendValue(a.bytes, Dtype::F32, v);
+      else m.a = factors[0][z].a;
+      if (!down || !e) for (float v : m.b) appendValue(b.bytes, Dtype::F32, v);
+      else m.b = factors[0][z].b;
+    }
+    raw.push_back(std::move(a));
+    raw.push_back(std::move(b));
+    factors[experts][z] = module("mlp.shared_expert." + shared[z], inputs, outputs);
+    dense.push_back(factors[experts][z]);
+  }
+  const auto config = adapterConfig(rank, rank * scale, false);
+  const model::LoraAdapterLayout layout{rank, float(scale)};
+  std::swap(raw.front().shape[0], raw.front().shape[2]);
+  writeAdapter(dir, dense, Dtype::F32, config, raw);
+  rejects(dir, layout, shapes, "experts.w1", "a gate A with the wrong broadcast axis");
+  std::swap(raw.front().shape[0], raw.front().shape[2]);
+  dense.push_back(module("linear_attn.in_proj_qkv", kHidden, kGdnQkv));
+  writeAdapter(dir, dense, Dtype::F32, config, raw);
+  rejects(dir, layout, shapes, "fused", "overlapping GDN updates");
+  dense.pop_back();
+  writeAdapter(dir, dense, Dtype::F32, config, raw);
+  const uint64_t planned = model::loraAdapterBytes(dir, layout, shapes);
+  const auto base = withoutUpdates(*layer);
+  model::attachLoraAdapter(backend, layers, dir, layout, layer->weights, true, kGdnHeads);
+  if (!fixture.weights.lora || fixture.weights.sharedLora || !layer->weights.logitsProjection.lora ||
+      layer->gdnIn.lora.values() != 4 * rank || layer->gdnIn.lora.rank != rank ||
+      layer->weights.actualAllocatedBytes < planned || layer->weights.actualAllocatedBytes > planned + 16384)
+    fail("Tinker adapter is missing modules or has the wrong packing");
+  const Linear decode(backend.capabilities(), Int8Activations::Off, StepKind::Decode);
+  const auto x = randomRows(7, kHidden);
+  const auto check = [&](const Projection &plain, const Projection &adapted, Kind kind,
+                         std::vector<const Tensor *> tensors, uint32_t begin, uint32_t end) {
+    const auto ref = matmul(tensors, x, 7);
+    std::vector<double> delta(ref.size()), magnitude(ref.size());
+    uint32_t column = 0;
+    for (uint32_t i = begin; i < end; ++i) {
+      update(dense[i], scale, x, 7, kHidden, {}, column, plain.outputSize, delta, magnitude);
+      column += dense[i].out;
+    }
+    const auto result = compare(run(backend, decode, kind, adapted, x, {}, 7),
+                                run(backend, decode, kind, plain, x, {}, 7), ref, delta, magnitude,
+                                kind == Kind::Head, dense[begin].name);
+    if (!result.values || result.outside || !result.deltaWithin()) fail("Tinker projection mismatch: " + result.first);
+  };
+  check(base.gdnIn, layer->gdnIn, Kind::Plain, {&layer->qkv, &layer->z, &layer->ba}, 0, 4);
+  check(base.head, layer->weights.logitsProjection, Kind::Head, {&layer->head}, 4, 5);
+
+  // Simulate an SSD load by exposing only even slots until the resident pass
+  // finishes. Both halves must use the original expert ids and the same A x.
+  struct Stream final : MoeExpertStream {
+    void addLoad(CommandGraph &, std::span<const MoeLoadPart>, uint32_t,
+                 const std::function<void()> &beside) const override { beside(); }
+    bool whole() const override { return false; }
+  } stream;
+  BlockMoeWeights streamed = fixture.weights;
+  streamed.stream = &stream;
+  streamed.loadSlotTable = fixture.weights.slotTable;
+  streamed.slotTable = model::residentExpertSlots(backend, experts);
+  for (uint32_t i = 1; i < experts; i += 2)
+    static_cast<uint32_t *>(streamed.slotTable.contents())[i] = MOE_SLOT_ABSENT;
+  for (uint32_t rows : {1u, 7u, 37u}) {
+    const auto plan = MoE::plan(shape, rows, {.expertTile = rows < 8 ? MoeExpertTile::M8 : MoeExpertTile::M32,
+                                             .ggufTile = MoeGgufTile::Mma});
+    moe_fixture::Buffers f;
+    moe_fixture::allocate(backend, f, plan);
+    auto &buffers = f.moe;
+    const auto input = randomRows(rows, kHidden);
+    buffers.input = moe_fixture::bfloatBuffer(backend, input, "input");
+    buffers.output = moe_fixture::zeros(backend, input.size() * 2, "output");
+    CommandGraph graph;
+    test::addMoeStep(graph, buffers, fixture.weights, plan);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    const auto *selected = static_cast<const uint32_t *>(buffers.scratch.selectedExperts.contents());
+    const auto *weights = static_cast<const float *>(buffers.scratch.routingWeights.contents());
+    const auto *y = static_cast<const uint16_t *>(buffers.output.contents());
+    double error = 0, norm = 0;
+    for (uint32_t row = 0; row < rows; ++row) {
+      std::vector<double> ref(kHidden);
+      for (uint32_t r = 0; r < shape.routesPerToken(); ++r) {
+        const uint32_t route = row * shape.routesPerToken() + r, e = selected[route];
+        const auto project = [&](uint32_t z, const float *in) {
+          const Module &m = factors[e][z];
+          const auto &w = e == experts ? fixture.shared[z] : fixture.routed[z];
+          const uint32_t first = e == experts ? 0 : e * m.out;
+          const auto dot = [](const float *a, const float *b, uint32_t n) {
+            double v = 0;
+            for (uint32_t i = 0; i < n; ++i) v += double(a[i]) * b[i];
+            return v;
+          };
+          std::array<float, rank> t;
+          for (uint32_t i = 0; i < rank; ++i) t[i] = dot(m.a.data() + i * m.in, in, m.in);
+          std::vector<float> out(m.out);
+          for (uint32_t c = 0; c < m.out; ++c)
+            out[c] = fixture.scale(z, e) * dot(w.row(first + c), in, m.in) + scale * dot(m.b.data() + c * rank, t.data(), rank);
+          return out;
+        };
+        const auto gate = project(0, input.data() + row * kHidden);
+        auto up = project(1, input.data() + row * kHidden);
+        for (uint32_t c = 0; c < width; ++c) up[c] *= silu(gate[c]);
+        const auto down = project(2, up.data());
+        for (uint32_t c = 0; c < kHidden; ++c) ref[c] += weights[route] * down[c];
+      }
+      for (uint32_t c = 0; c < kHidden; ++c) {
+        const double diff = bf16ToFloat(y[row * kHidden + c]) - ref[c];
+        error += diff * diff;
+        norm += ref[c] * ref[c];
+      }
+    }
+    const double relative = std::sqrt(error / norm);
+    const std::vector<uint16_t> resident(y, y + input.size());
+    CommandGraph streamedGraph;
+    test::addMoeStep(streamedGraph, buffers, streamed, plan);
+    static_cast<void>(backend.submitCommandAsync(streamedGraph.dispatches()).wait());
+    if (!std::equal(resident.begin(), resident.end(), y)) fail("Tinker streamed and resident outputs differ");
+    note(std::to_string(rows) + " rows, relative RMS error " + fixed(relative));
+    if (!(relative < 0.02)) fail("Tinker expert outputs disagree with the independent reference");
+  }
+  section("Tinker split GDN, vocabulary head, broadcast experts and shared expert");
+}
+
 // Check the dense projections against PEFT and preserve the original
 // shared segments, including a layer the adapter leaves untouched.
 void shared(MetalBackend &backend) {
@@ -2086,7 +2242,7 @@ void plan(const char *metallib) {
 int main(int argc, char **argv) {
   @autoreleasepool {
     if (argc < 2) {
-      std::cerr << "usage: lora-peft METALLIB [formats] [zero] [layers] [shared] [muse] [refusals] [plan] "
+      std::cerr << "usage: lora-peft METALLIB [formats] [zero] [layers] [shared] [tinker] [muse] [refusals] [plan] "
                    "[NAME of a format...]\n";
       return 2;
     }
@@ -2099,7 +2255,7 @@ int main(int argc, char **argv) {
       const size_t named = only.size();
       for (uint32_t f = 0; f <= FMT_COUNT; ++f)
         if (formatName(f) == s) only.push_back(f);
-      if (only.size() == named && s != "formats" && s != "zero" && s != "layers" && s != "shared" && s != "muse" &&
+      if (only.size() == named && s != "formats" && s != "zero" && s != "layers" && s != "shared" && s != "tinker" && s != "muse" &&
           s != "refusals" && s != "plan" && s != "negative") {
         std::cerr << "lora-peft: " << s << " is no section and no format\n";
         return 2;
@@ -2120,6 +2276,7 @@ int main(int argc, char **argv) {
       if (wants("zero")) zero(backend);
       if (wants("layers")) layers(backend);
       if (wants("shared")) shared(backend);
+      if (wants("tinker")) tinker(backend);
       if (wants("muse")) muse(backend);
       if (wants("refusals")) refusals(backend);
       if (wants("plan")) plan(argv[1]);

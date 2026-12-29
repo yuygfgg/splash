@@ -51,6 +51,8 @@ struct LoraTargetShapes final {
   struct Layer final {
     LoraSegment query, attentionGate, key, value, attentionOutput, gate, up, down, gdnQkv, gdnZ, gdnBeta, gdnAlpha,
         gdnOutput, sharedGate, sharedUp, sharedDown;
+    LoraSegment gdnQuery, gdnKey, gdnValue;
+    uint32_t experts = 0;
     bool operator==(const Layer &) const = default;
   };
   std::vector<Layer> layers;

@@ -2443,8 +2443,8 @@ Each module has one `.lora_A.weight` and one `.lora_B.weight`, F32, F16 or
 BF16, of the shapes its projection and rank require. After the optional
 `base_model.model.` prefix, both tensors must name the same module. A
 decoder module follows `layers.N.`, `model.layers.N.` or
-`model.language_model.layers.N.`, where `N` is the layer number. The head's
-whole name is `lm_head`.
+`model.language_model.layers.N.`, where `N` is the layer number. The head accepts
+`lm_head` or the Tinker name `model.unembed_tokens`.
 
 In `adapter_config.json`, `rank_pattern` overrides `r` and `alpha_pattern`
 overrides `lora_alpha` independently for each module. Ranks are integers
@@ -2462,24 +2462,42 @@ on layer 3 is `layers.3.self_attn.q_proj`.
 | Component | Module prefix | Projection names |
 |---|---|---|
 | Attention | `self_attn.` | `q_proj`, `k_proj`, `v_proj`, `o_proj`; Muse Glimmer's `gate_proj` |
-| GDN | `linear_attn.` | `in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a`, `out_proj` |
+| GDN | `linear_attn.` | `in_proj_qkv` or separate `in_proj_q`, `in_proj_k`, `in_proj_v`, plus `in_proj_z`, `in_proj_b`, `in_proj_a`, `out_proj` |
 | Dense FFN | `mlp.` | `gate_proj`, `up_proj`, `down_proj` |
 | MoE shared expert | `mlp.shared_expert.` | `gate_proj`, `up_proj`, `down_proj` |
-| Vocabulary head | None | `lm_head` |
+| MoE routed experts | `mlp.experts.` | `w1` (gate), `w3` (up), `w2` (down) |
+| Vocabulary head | None | `lm_head`, `model.unembed_tokens` |
 
 Muse Glimmer keeps the attention's output gate in a module of its own,
 `self_attn.gate_proj`, beside the FFN's `mlp.gate_proj`. Splash tells the
 two apart by their prefix, so a name without one is refused. The Qwen
 families' `q_proj` holds that gate, and they take no `self_attn.gate_proj`.
 
-Shared expert updates require Qwen4-35B-A3B or Qwen3.8-Flash-Next with
-looping off. An adapted shared expert runs separately on the GPU, which
-can increase the time per token.
+Use the original Tinker export directory. No conversion or weight merge
+is necessary. In each GDN layer, use either the fused QKV module or the
+separate modules. Splash rejects an adapter that mixes both in one layer.
 
-Routed experts (`target_parameters`), other families' shared experts,
-Inkling 2's layers, vision towers and multi-token prediction heads take no
-updates. Splash checks the configuration before the tensors. It refuses
-the whole adapter for settings such as DoRA, a bias, `modules_to_save` or
+Expert updates require Qwen4-35B-A3B or Qwen3.8-Flash-Next with looping
+off. In a layer with routed updates, each routed or shared expert module
+can have rank 1 to 32. The shared expert uses ordinary 2D matrices.
+Routed factors use the following shapes. `E` is the number of routed
+experts, `H` is the hidden size, `I` is the expert width, and `R` is the
+module rank.
+
+| Module | A | B |
+|---|---|---|
+| `w1`, `w3` | `[1, R, H]` | `[E, I, R]` |
+| `w2` | `[E, R, I]` | `[1, H, R]` |
+
+Qwen4-35B-A3B uses `E = 256`, `H = 2048` and `I = 512`. A size of 1 in
+the first dimension means that all routed experts use the same matrix.
+Splash uses the expert ID to select the other factor, even when the
+expert weights stream from SSD.
+
+Splash does not accept PEFT `target_parameters`, other families' expert
+updates, Inkling 2 layers, vision towers or multi-token prediction heads.
+Splash checks the configuration before the tensors. It refuses the
+whole adapter for settings such as DoRA, a bias, `modules_to_save` or
 `fan_in_fan_out`, for an unrecognized tensor path, a missing or duplicate
 matrix or a mismatch with the target's projections. For selected
 layers (`layers_to_transform`, with or without `layers_pattern`), Splash
