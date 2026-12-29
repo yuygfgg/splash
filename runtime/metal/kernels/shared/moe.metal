@@ -542,23 +542,33 @@ kernel void lora_moe_reduce(device const bfloat4 *inter [[buffer(0)]], device co
                             device const float *weights [[buffer(4)]], device float2 *t [[buffer(5)]],
                             constant MoeGatherParams &p [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
                             uint lane [[thread_index_in_simdgroup]], uint slot [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float partial[32];
+  // Reuse each intermediate vector across four consecutive rows of A.
+  constexpr uint ranks = MOE_LORA_REDUCE_RANKS;
+  static_assert(ranks == 4, "one float4 of rank values per route");
+  threadgroup float4 partial[32];
   const uint route = group.y * p.routes_per_row + slot;
   const uint row = route_rows[route], quads = p.input_size / 4;
-  float sum = 0;
+  const uint first = group.x * ranks;
+  float4 sum = 0;
   if (row != ~0u) {
     device const bfloat4 *x = inter + row * quads;
-    device const bfloat4 *w = a + (selected[route] * MOE_LORA_RANK + group.x) * quads;
-    for (uint i = lane; i < quads; i += 32) sum += dot(float4(w[i]), float4(x[i]));
+    device const bfloat4 *w = a + (selected[route] * MOE_LORA_RANK + first) * quads;
+    for (uint i = lane; i < quads; i += 32) {
+      const float4 v = float4(x[i]);
+#pragma unroll
+      for (uint j = 0; j < ranks; ++j) sum[j] += dot(float4(w[j * quads + i]), v);
+    }
   }
-  const float value = simd_sum(sum);
+  const float4 value = simd_sum(sum);
   if (!lane) partial[slot] = value * weights[route];
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (!slot && !lane) {
     const uint shared = p.routes_per_row - 1;
-    float routed = 0;
+    float4 routed = 0;
     for (uint i = 0; i < shared; ++i) routed += partial[i];
-    t[group.y * MOE_LORA_RANK + group.x] = float2(routed, partial[shared]);
+#pragma unroll
+    for (uint j = 0; j < ranks; ++j)
+      t[group.y * MOE_LORA_RANK + first + j] = float2(routed[j], partial[shared][j]);
   }
 }
 

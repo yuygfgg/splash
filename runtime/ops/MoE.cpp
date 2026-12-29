@@ -438,7 +438,7 @@ void MoE::addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
               {scratch.expertIntermediate, weights.lora.downA, scratch.selectedExperts, scratch.routeRows,
                scratch.routingWeights, t},
               MoeGatherParams{shape.expertIntermediateSize, shape.routesPerToken()},
-              {MOE_LORA_RANK, plan.rows(), 1}, {32 * shape.routesPerToken(), 1, 1});
+              {MOE_LORA_RANK / MOE_LORA_REDUCE_RANKS, plan.rows(), 1}, {32 * shape.routesPerToken(), 1, 1});
     graph.add("lora_moe_combine",
               {scratch.expertOutput, scratch.routeRows, scratch.routingWeights, residual, buffers.output, t,
                weights.lora.downB},

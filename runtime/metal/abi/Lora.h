@@ -8,6 +8,8 @@
 
 // Tinker expert factors occupy one 32-wide tile. Shorter ranks have zero padding.
 #define MOE_LORA_RANK 32u
+// Rank components computed together for each token in lora_moe_reduce.
+#define MOE_LORA_REDUCE_RANKS 4u
 
 struct GgufLora {
   uint32_t rank;         // a multiple of GGUF_STAGED_STEP
