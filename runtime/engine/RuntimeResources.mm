@@ -484,6 +484,36 @@ protocol::StartFailureKind stageFailureKind(RuntimeResourceStage stage) noexcept
   return Kind::Internal;
 }
 
+// A mixer split never displaces a requested context or a lane. A refused program leaves the GPU plan intact.
+AneFfnStart startAneMixers(metal::MetalBackend &backend, const EngineMemoryPlan &gpu,
+                           std::optional<EngineMemoryPlan> plan, uint32_t asked,
+                           const std::function<bool()> &cancelled) {
+  using Kind = AneFfnOutcome::Kind;
+  const uint32_t context = gpu.maximumContextTokens();
+  AneFfnStart start;
+  if (!plan || plan->maximumContextTokens() < std::min(asked, context) || !plan->runsAsMany(gpu)) {
+    start.outcome = {Kind::Refused, "insufficient memory for the mixer split", context, context};
+    return start;
+  }
+  try {
+    start.mixers = std::make_unique<ops::AneMixers>(backend, cancelled);
+  } catch (const ane::Interrupted &) {
+    throw;
+  } catch (const std::exception &error) {
+    if ((cancelled && cancelled()) || !backend.healthy()) throw;
+    start.outcome = {Kind::Unavailable, error.what(), context, context};
+    logWarning("Neural Engine mixer split unavailable (", error.what(), "). The GPU runs alone.");
+    return start;
+  }
+  start.outcome = {Kind::Split, "fp16 mixer projections", plan->maximumContextTokens(), context};
+  start.plan = std::move(plan);
+  logLine("Neural Engine mixer split uses fp16 for ", ops::AneMixers::kColumns,
+          " QKV or query channels from ", ops::AneMixers::kMinimumRows,
+          " prefill rows. The ANE also takes GDN gates in a pipeline and ", ops::AneMixers::kOutputColumns,
+          " output channels when free. Accelerate computes leading QKV columns in full pipelined chunks.");
+  return start;
+}
+
 } // namespace
 
 std::string startMemoryRefusal(std::string_view why) {
@@ -633,12 +663,16 @@ RuntimeResources::RuntimeResources(
       kvPages_(std::move(kvPages)),
       stateStorage_(std::move(stateStorage)), kvTier_(std::move(kvTier)),
       diskSpace_(std::move(diskSpace)), kvPool_(std::move(kvPool)),
-      cache_(std::move(cache)), aneFfn_(std::move(aneFfn.split)),
+      cache_(std::move(cache)), aneFfn_(std::move(aneFfn.split)), aneMixers_(std::move(aneFfn.mixers)),
       blockCache_(std::move(blockCache)), historyStream_(std::move(historyStream)),
       releasableMemory_(model_.images.get(), model_.expertStore(),
-                        ReleasableMemory::Split{[this] { return aneFfn_ && aneFfn_->release(); },
+                        ReleasableMemory::Split{[this] {
+                                                  if (aneMixers_) return aneMixers_->release();
+                                                  return aneFfn_ && aneFfn_->release();
+                                                },
                                                 [this] {
                                                   if (aneFfn_) aneFfn_->restore();
+                                                  if (aneMixers_) aneMixers_->restore();
                                                 }}),
       aneFfnOutcome_(aneFfn.outcome), kvFormat_(kvFormat), buildId_(std::move(buildId)),
       cancelled_(std::move(cancelled)), spillAlways_(spillAlways), verifyRows_(verifyRows) {
@@ -881,9 +915,17 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     return EngineMemoryPlanResult{std::nullopt, std::move(status)};
   };
   const auto planMemory = [&](uint64_t aneFfnBytes) { return planWith(inputs, stateStagingBytes, aneFfnBytes); };
+  bool tryMixers = false;
   // Sizes the stores beside `stagingBytes`. A setting that no budget holds is refused at once.
   const auto planStores = [&](uint64_t stagingBytes) {
     StreamedMemoryResult planned = streamedPlan(inputs, stagingBytes, 0);
+    // Leave room for the shared surfaces unless doing so would force another store to stream.
+    if (tryMixers && planned.plan) {
+      auto withMixers = streamedPlan(inputs, stagingBytes, ops::AneMixers::plannedBytes());
+      if (withMixers.plan && (planned.plan->expertBytes || !withMixers.plan->expertBytes) &&
+          (planned.plan->tableBytes || !withMixers.plan->tableBytes))
+        planned = std::move(withMixers);
+    }
     if (!planned.plan && !planned.requiredBytes)
       throw RuntimeResourcesError(RuntimeResourceStage::Configuration, planned.error);
     stores = planned.plan.value_or(StreamedMemoryPlan{});
@@ -899,6 +941,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   };
   try {
     files = readModelFiles(*backend, config, readers);
+    tryMixers = config.aneFfn.enabled && !config.aneFfn.given && device.isApple7Or8() &&
+                model::supportsAneMixers(files.target) && !ane::unavailable();
     if (!files.weights.tableRefusal.empty()) {
       if (config.pleMemory.mode == StreamedSetting::Mode::Size)
         throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
@@ -947,7 +991,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                         config.lanes);
     if (config.lanes > model::ExecutionLimits::defaultLanes)
       fewerStores =
-          streamedPlan(inputsOf(model::ExecutionLimits::defaultLanes), stateStagingBytes, 0).plan.value_or(stores);
+          streamedPlan(inputsOf(model::ExecutionLimits::defaultLanes), stateStagingBytes,
+                       tryMixers ? ops::AneMixers::plannedBytes() : 0).plan.value_or(stores);
     // Fail before loading what macOS cannot make room for; the guard keeps checking as residency grows.
     admitMetalOperation(weights.targetWeightsBytes + weights.draftWeightsBytes);
   } catch (const RuntimeResourcesError &) {
@@ -1078,7 +1123,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         requestedContextTokens ? RequestedContext{.tokens = requestedContextTokens}
                                : RequestedContext{.tokens = config.relaunchContext,
                                                   .relaunch = config.relaunchContext != 0};
-    AneFfnStart aneFfn = startAneFfn(splitModel, config.aneFfn, splitContext, planMemory, config.cancelled);
+    AneFfnStart aneFfn =
+        tryMixers ? startAneMixers(*backend, memoryPlan, planMemory(ops::AneMixers::plannedBytes()).plan, asked,
+                                   config.cancelled)
+                  : startAneFfn(splitModel, config.aneFfn, splitContext, planMemory, config.cancelled);
     if (aneFfn.plan)
       memoryPlan = std::move(*aneFfn.plan);
     const uint32_t served = asked ? std::min(asked, memoryPlan.maximumContextTokens()) : aneFfn.outcome.context;
@@ -1321,7 +1369,7 @@ model::RuntimeContext RuntimeResources::modelContext() {
           [key](std::string_view line) { ane::remember(key, line); },
           memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection,
           memoryPlan_.model().footprint.runtime.joinsExperts,
-          memoryGovernor_->unheldAdmission()};
+          memoryGovernor_->unheldAdmission(), aneMixers_.get()};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {
@@ -1359,6 +1407,13 @@ std::optional<model::ExpertStoreStats> RuntimeResources::streamedExpertStats() c
 }
 
 AneFfnSnapshot RuntimeResources::aneFfnSnapshot() const {
+  if (aneMixers_) {
+    const auto &served = aneMixers_->served();
+    const bool stopped = aneMixers_->retired();
+    return {stopped ? AneFfnSnapshot::State::Stopped : AneFfnSnapshot::State::Split,
+            stopped ? aneMixers_->reason() : aneFfnOutcome_.reason,
+            ops::AneMixers::kShare, ops::AneMixers::kMinimumRows, served.commands, served.evaluations, served.milliseconds};
+  }
   if (!aneFfn_)
     return {.reason = aneFfnOutcome_.reason};
   const bool stopped = aneFfn_->retired();
@@ -1396,7 +1451,8 @@ ActualMemoryReport RuntimeResources::actualMemoryReport(
     report.spilledKvTableBytes += staging.tableBytes;
   }
   report.stateStagingBytes = modelMemory.stateStagingBytes;
-  report.aneFfnBytes = aneFfn_ ? aneFfn_->allocatedBytes() : 0;
+  if (aneFfn_) report.aneFfnBytes = aneFfn_->allocatedBytes();
+  if (aneMixers_) report.aneFfnBytes = aneMixers_->allocatedBytes();
   if (const auto table = streamedTableStats()) report.streamedTableBytes = table->cacheBytes;
   // An optional warmup may end with a rolled-back allocation and no command after it, so refresh the counts.
   metal::MetalMemoryStats memory = backend_->refreshMemoryStats();

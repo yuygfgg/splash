@@ -83,7 +83,8 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
   std::vector<Tensor> result{
       {&Qwen4Scratch::streams, g.streamRowBytes(), 0, true},
       {&Qwen4Scratch::low, bytesFor<uint16_t>(g.hyperRank), 0, false},
-      {&Qwen4Scratch::weights, bytesFor<float>(g.hyperConnections), 0, own},
+      // The ANE path prepares the next chunk's mix before this chunk consumes its injection weights.
+      {&Qwen4Scratch::weights, bytesFor<float>(g.hyperConnections), 0, true},
       {&Qwen4Scratch::ffnWeights, bytesFor<float>(g.hyperConnections), 0, true},
       {&Qwen4Scratch::normPartials, 0, ops::HyperNormScratch::kPartialsBytes, false},
       {&Qwen4Scratch::normCounters, 0, ops::HyperNormScratch::kCountersBytes, false},

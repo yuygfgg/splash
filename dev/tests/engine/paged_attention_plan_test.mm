@@ -1316,6 +1316,11 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
               "a chunk's reduce departed from its plan");
     }
   };
+  const auto rowLists = [&](uint32_t lane) {
+    const auto &seq = plan.sequences()[lane];
+    return gTile == ops::AttentionTile::Register && data.queryHeads == 16 && data.layout.format == kv::Format::Int8 &&
+           blocks.stride && !blocks.locations && !command.tree && seq.splits == 1 && seq.rows > SPLASH_TARGET_VERIFY_ROWS;
+  };
   // The split and reduce of `run` on slots from `slot`, whose sequences'
   // tiles from `firstTile(lane)` on it attends.
   const auto checkRun = [&](const ops::AttentionPlan::Dispatch &run, SplashKvLayer layer, uint32_t slot,
@@ -1392,8 +1397,9 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
       return next;
     };
     require(dispatches.size() >= encoded + 2, "production attention encoded fewer dispatches than its runs");
-    const uint32_t next = checkDispatch(dispatches[encoded], splitGroups,
-                                        plan.splitPipeline(static_cast<bool>(blocks.locations)));
+    std::string pipeline = plan.splitPipeline(static_cast<bool>(blocks.locations));
+    if (rowLists(run.first)) pipeline += "_rows";
+    const uint32_t next = checkDispatch(dispatches[encoded], splitGroups, pipeline);
     checkDispatch(dispatches[encoded + 1], plan.reduceGroups(run),
                   std::string(plan.reducePipeline()) + ops::tableSuffix(how.input));
     require(dispatches[encoded].addresses.buffers == pageTables && !dispatches[encoded + 1].addresses.buffers,
@@ -1437,7 +1443,7 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
       ops::AttentionPlan::Dispatch run = listed ? planned : ops::AttentionPlan::Dispatch{.first = first};
       if (listed) past = end;
       for (; past < end && histories[past].kv.offset == layer.offset &&
-             histories[past].kv.extent_pages == layer.extent_pages;
+             histories[past].kv.extent_pages == layer.extent_pages && rowLists(first) == rowLists(past);
            ++past) {
         const ops::AttentionPlan::Sequence &sequence = plan.sequences()[past];
         const uint32_t tiles = kv::attentionTiles(sequence.rows) - sequence.firstTile;
@@ -3404,6 +3410,14 @@ void checkGeometry(metal::MetalBackend &backend, const Geometry &geometry, kv::F
     checkPackedLanes(backend, heads, layout, ops::StepKind::Decode, true);
   if (selectsBlocks(layout)) {
     // A chunk with a short last tile, that tile alone, and lanes of their own histories.
+    if (gTile == ops::AttentionTile::Register && heads == 16 && format == kv::Format::Int8) {
+      // One split, several wraps of each row's block ring and a last tile with only three live rows.
+      const std::array longLane{Lane{259, 6145, 0}};
+      auto selected = makeCase(backend, heads, layout, longLane);
+      setQsaMasks(selected);
+      checkReference(selected, run(backend, selected));
+      checkLastTiles(backend, heads, layout, longLane, true);
+    }
     const std::array chunkLane{Lane{77, 6145, 0}};
     auto prefill = makeCase(backend, heads, layout, chunkLane);
     setQsaMasks(prefill);

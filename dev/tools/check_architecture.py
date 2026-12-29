@@ -117,6 +117,7 @@ LAYER_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset(
         ("runtime/engine/AneFfnStartup.cpp", "ane/Program.hpp"),
         ("runtime/engine/AneFfnStartup.hpp", "ops/AneFfn.hpp"),
         ("runtime/engine/AneFfnStartup.hpp", "ops/AneFfnCalibration.hpp"),
+        ("runtime/engine/AneFfnStartup.hpp", "ops/AneMixers.hpp"),
         ("runtime/engine/KvPageTier.hpp", "ops/KvSlotFormat.hpp"),
         ("runtime/engine/KvPageTier.hpp", "ops/PageStorage.hpp"),
         ("runtime/engine/MemoryPlan.hpp", "metal/DeviceCapabilities.hpp"),

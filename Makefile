@@ -235,7 +235,7 @@ $(HOST_STEP_LIB): $(HOST_STEP_SOURCE)
 
 ENGINE_BUILD := $(BUILD)/engine
 ENGINE_LIBRARY := $(ENGINE_BUILD)/libsplash.a
-ENGINE_LINKFLAGS := -framework Foundation -framework Metal -framework IOKit \
+ENGINE_LINKFLAGS := -framework Accelerate -framework Foundation -framework Metal -framework IOKit \
 	-framework IOSurface -framework AVFoundation -framework CoreMedia \
 	-framework CoreVideo
 ENGINE_DEPFLAGS := -MMD -MP
@@ -273,6 +273,7 @@ ENGINE_INSTRUMENTED_METAL_OBJECT := $(ENGINE_BUILD)/metal/MetalBackendInstrument
 ENGINE_INSTRUMENTED_ANE_OBJECT := $(ENGINE_BUILD)/ane/ProgramInstrumented.o
 ENGINE_INSTRUMENTED_RUNTIME_OBJECT := $(ENGINE_BUILD)/model/RuntimeInstrumented.o
 ENGINE_CPP_SOURCES := \
+	runtime/ops/AneMixers.cpp \
 	runtime/ops/AneFfn.cpp \
 	runtime/ops/AneFfnCalibration.cpp \
 	runtime/ops/AneFfnMeasurement.cpp \

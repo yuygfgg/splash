@@ -316,7 +316,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
   const uint32_t layer = step.gdnLayer++;
   linear.add(step.graph,
              {.input = b.normalized, .output = b.gdnPacked, .scratch = b.linearScratch,
-              .prepared = std::move(normalized)},
+              .prepared = std::move(normalized), .aneMixers = b.aneMixers},
              mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
   const ops::LinearPlan outputPlan = linear.plan(
       mixer.outputProjection, step.rows, output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None);
@@ -357,7 +357,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
   }
   linear.add(step.graph,
              {.input = b.gdnHidden, .output = std::move(output.rows), .residual = std::move(output.residual),
-              .scratch = b.linearScratch, .prepared = std::move(hidden)},
+              .scratch = b.linearScratch, .prepared = std::move(hidden), .aneMixers = b.aneMixers},
              mixer.outputProjection, outputPlan);
 }
 
@@ -376,7 +376,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const ops::LaneTable &pageTables = step.pageTables[geometry_.kvLayout.blockPage(layer)];
   linear.add(step.graph,
              {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
-              .prepared = std::move(normalized)},
+              .prepared = std::move(normalized), .aneMixers = b.aneMixers},
              mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
   // The q/k projection stores each row's key and value in its page slot.
   ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin,
@@ -423,7 +423,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
       output.residual ? addReadResidual(step, std::move(output.residual)) : metal::MetalBuffer{};
   linear.add(step.graph,
              {.input = b.attentionHidden, .output = std::move(output.rows), .residual = std::move(residual),
-              .scratch = b.linearScratch, .prepared = hidden},
+              .scratch = b.linearScratch, .prepared = hidden, .aneMixers = b.aneMixers},
              mixer.outputProjection, outputPlan);
 }
 

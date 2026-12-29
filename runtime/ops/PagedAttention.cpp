@@ -77,6 +77,8 @@ struct CompiledAttention final {
   bool gatesAfterQueries = false;
   double normEpsilon = SPLASH_RMS_EPSILON;
   kv::Formats pairFormats = 0;
+  // Register kernels that can compact a block list independently for each query row.
+  kv::Formats rowFormats = 0;
   [[nodiscard]] constexpr bool laneParts() const noexcept { return queryHeads / kvHeads % 8 == 0; }
 };
 constexpr std::array kCompiledAttention{
@@ -86,7 +88,7 @@ constexpr std::array kCompiledAttention{
     CompiledAttention{24, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g12_vt", "_kv2_vt"},
     CompiledAttention{16, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g8_vt", "_kv2_vt",
                       kv::kElementFormats | kv::formatBit(kv::Format::Nvfp4), false, SPLASH_RMS_EPSILON,
-                      kv::formatBit(kv::Format::Int8)},
+                      kv::formatBit(kv::Format::Int8), kv::formatBit(kv::Format::Int8)},
     CompiledAttention{32, 4, 128, kv::Reads::EveryPage, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
     CompiledAttention{32, 2, 128, kv::Reads::EveryPage, true, false, 64, true, 2047, "_kv2_g16_d128", "_kv2_d128",
                       kv::kElementFormats | kv::formatBit(kv::Format::Q4), true, SPLASH_RMS_EPSILON_E5},
@@ -667,6 +669,14 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
   requireBytes(partials, workspace.partialsBytes, "attention partials");
   requireBytes(statistics, workspace.statisticsBytes, "attention statistics");
   requireSinks(sinks, plan.sinks, plan.queryHeads);
+  // Choose the reduction order per sequence. Staging a history or batching it with a
+  // shorter prompt must not change which blocks share an online softmax step.
+  const bool rowKernel = plan.registerTile_ && (kernel.rowFormats & kv::formatBit(plan.layout.format)) && !rows.tree;
+  const auto rowLists = [&](uint32_t s) {
+    const auto &blocks = histories[s].blocks;
+    return rowKernel && planned[s].splits == 1 && planned[s].rows > SPLASH_TARGET_VERIFY_ROWS &&
+           blocks.stride && !blocks.locations;
+  };
   // A dispatch binds one set of lists.
   const auto dispatchBlocks = [&](const AttentionPlan::Dispatch &dispatch) {
     AttentionBlocks blocks{};
@@ -727,7 +737,8 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       reduce.push_back(counts);
     }
     if (plan.sinks) reduce.push_back(sinks);
-    const std::string splitPipeline = plan.splitPipeline(static_cast<bool>(blocks.locations));
+    std::string splitPipeline = plan.splitPipeline(static_cast<bool>(blocks.locations));
+    if (rowLists(dispatch.first)) splitPipeline += "_rows";
     const metal::DispatchSize threads = plan.splitThreads();
     if (plan.stepSplits()) {
       // The device writes the list and the grid.
@@ -847,7 +858,8 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
         encodeChunk(run, layer);
         continue;
       }
-      for (; next < end && sameLayer(histories[next].kv, layer); ++next) {
+      const bool compact = rowLists(first);
+      for (; next < end && sameLayer(histories[next].kv, layer) && rowLists(next) == compact; ++next) {
         const AttentionPlan::Sequence &sequence = planned[next];
         const uint32_t tiles = kv::attentionTiles(sequence.rows) - sequence.firstTile;
         ++run.sequences;

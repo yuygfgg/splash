@@ -70,6 +70,9 @@ public:
     std::function<bool()> interrupted;
   };
 
+  // A client stalls if a program queues another evaluation while this many are in flight.
+  static constexpr uint32_t kMostInFlight = 127;
+
   // Keeps the source and `weights` in `cache` under the service's key, so that later processes load without compiling.
   Program(std::string_view mil, std::span<const uint8_t> weights, Limits limits,
           const std::filesystem::path &cache = cacheDirectory());

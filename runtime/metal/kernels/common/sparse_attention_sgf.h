@@ -423,6 +423,153 @@ inline void sparse_store_nvfp4_values(threadgroup SparseScratch<SplashKvNvfp4> &
   }
 }
 
+// Apply the online softmax to four score fragments. Rescale the accumulated values only when the maximum changes.
+template <bool Quantized, class Scales>
+inline void sparse_softmax(thread float2 (&scores)[4], thread const bool2 (&allowed)[4],
+                           thread const Scales &key_scale, thread const Scales &value_scale,
+                           thread float2 (&output)[32], thread float2 &row_max, thread float2 &row_sum,
+                           thread float2 (&weights)[4]) {
+  float2 local_max(-INFINITY);
+#pragma unroll
+  for (uint s = 0; s < 4; ++s) {
+    float2 score = scores[s];
+    if constexpr (Quantized)
+      score *= key_scale[s];
+    score *= 0.0625f;
+    scores[s] = float2(allowed[s].x ? score.x : -INFINITY, allowed[s].y ? score.y : -INFINITY);
+    local_max = max(local_max, scores[s]);
+  }
+  local_max = max(local_max, simd_shuffle_xor(local_max, 2));
+  local_max = max(local_max, simd_shuffle_xor(local_max, 4));
+  local_max = max(local_max, simd_shuffle_xor(local_max, 16));
+  const float2 next_max = max(row_max, local_max);
+  float2 probability[4];
+  float2 local_sum(0.0f);
+#pragma unroll
+  for (uint s = 0; s < 4; ++s) {
+    probability[s] = float2(allowed[s].x ? fast::exp(scores[s].x - next_max.x) : 0.0f,
+                            allowed[s].y ? fast::exp(scores[s].y - next_max.y) : 0.0f);
+    local_sum += probability[s];
+  }
+  local_sum += simd_shuffle_xor(local_sum, 2);
+  local_sum += simd_shuffle_xor(local_sum, 4);
+  local_sum += simd_shuffle_xor(local_sum, 16);
+  const float2 scale(next_max.x == -INFINITY || next_max.x == row_max.x ? 1.0f : fast::exp(row_max.x - next_max.x),
+                     next_max.y == -INFINITY || next_max.y == row_max.y ? 1.0f : fast::exp(row_max.y - next_max.y));
+  row_sum = row_sum * scale + local_sum;
+  row_max = next_max;
+  if (simd_any(scale.x != 1.0f || scale.y != 1.0f)) {
+#pragma unroll
+    for (uint d = 0; d < 32; ++d)
+      output[d] *= scale;
+  }
+#pragma unroll
+  for (uint s = 0; s < 4; ++s)
+    weights[s] = float2(allowed[s].x ? float(bfloat(probability[s].x * value_scale[s])) : 0.0f,
+                        allowed[s].y ? float(bfloat(probability[s].y * value_scale[s])) : 0.0f);
+}
+
+inline void sparse_store(device float *partials, device float *statistics, ulong row, uint fm,
+                         thread const float2 (&output)[32], float2 row_max, float2 row_sum) {
+  constexpr uint D = kSparseSgfDimension;
+  device float *target = partials + row * D;
+#pragma unroll
+  for (uint d = 0; d < D / 8; ++d) {
+    target[8 * d + fm] = output[d].x;
+    target[D + 8 * d + fm] = output[d].y;
+  }
+  if (fm == 0) {
+    device float *stat = statistics + row * 2;
+    stat[0] = row_max.x;
+    stat[1] = row_sum.x;
+    stat[2] = row_max.y;
+    stat[3] = row_sum.y;
+  }
+}
+
+constant constexpr uint kRowBlockRing = 64;
+
+// Each simdgroup takes one query row and all eight heads of its KV head. A lane's
+// K operand holds all four tokens of a selected block for a pair of dimensions.
+// Its V operand holds the same dimension for two blocks. Both use the cache layout directly.
+template <uint KVHeads>
+inline void sparse_int8_row(device const bfloat *queries, device const SplashKvPage *pages,
+                            SplashKvLayer kv, uint head, device const uint *list, uint count,
+                            uint position, uint row, uint sg, uint lane, threadgroup uint *blocks,
+                            device float *partials, device float *statistics, ulong slot) {
+  constexpr uint D = kSparseSgfDimension, Tokens = SPLASH_ATTENTION_BLOCK_TOKENS;
+  constexpr uint PageBlocks = SplashKvPageTokens / Tokens, BlockBytes = D * Tokens;
+  static_assert(Tokens == 4 && D == 256 && kSparseSgfBlocks == 8, "eight blocks of four tokens");
+  const SplashKvAddressing<KVHeads, D, int8_t> addressing(kv, head);
+  const Lane l = lane_map(lane);
+  const uint fm = l.fm, fn = l.fn;
+  device const bfloat *q = queries + fn * D;
+  float2 output[32] = {};
+  float2 row_max(-INFINITY), row_sum(0);
+
+  // Compact the list in block order. At most seven entries remain when another
+  // 32 arrive. A 64-entry ring leaves room for both without padding the history.
+  uint at = 0, read = 0, written = 0;
+  while (at < count || read < written) {
+    while (written - read < kSparseSgfBlocks && at < count) {
+      const uint entry = at + lane < count ? list[at + lane] : 0;
+      const uint block = entry >> SPLASH_ATTENTION_BLOCK_ROW_BITS;
+      const uint take = ((entry >> sg) & 1u) && block <= position / Tokens;
+      const uint dst = written + simd_prefix_exclusive_sum(take);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      if (take) blocks[dst % kRowBlockRing] = block;
+      written += simd_sum(take);
+      at += 32;
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (read == written) break;
+    const uint live = min(kSparseSgfBlocks, written - read);
+    const auto blockAt = [&](uint i) { return blocks[(read + min(i, live - 1)) % kRowBlockRing]; };
+    const uint m = blockAt(fm), a = blockAt(fn), b = blockAt(fn + 1);
+    const auto page = addressing.page(pages[m / PageBlocks]);
+    device const uint4 *keys = reinterpret_cast<device const uint4 *>(page.keys + m % PageBlocks * BlockBytes);
+    const auto values = [&](uint block) {
+      const auto page = addressing.page(pages[block / PageBlocks]);
+      return reinterpret_cast<device const uint4 *>(page.values + block % PageBlocks * BlockBytes);
+    };
+    device const uint4 *v0 = values(a), *v1 = values(b);
+    const float4 key_scale = reinterpret_cast<device const float4 *>(page.key_scales)[m % PageBlocks];
+    const float4 value_scale = reinterpret_cast<device const float4 *>(page.value_scales)[m % PageBlocks];
+    float2 scores[4] = {};
+    bool2 allowed[4];
+#pragma unroll
+    for (uint j = 0; j < Tokens; ++j) allowed[j] = bool2(fm < live && m * Tokens + j <= position);
+
+#pragma clang loop unroll_count(2)
+    for (uint d = 0; d < D / 32; ++d) {
+      const uint4 k0 = keys[d * 8 + fn], k1 = keys[d * 8 + fn + 1];
+#pragma unroll
+      for (uint j = 0; j < 4; ++j) {
+        const uint dimension = d * 32 + j * 8 + fm;
+        const float2 x(q[dimension], q[dimension + D]);
+        const char4 lo = as_type<char4>(k0[j]), hi = as_type<char4>(k1[j]);
+#pragma unroll
+        for (uint t = 0; t < Tokens; ++t) mma(scores[t], half2(lo[t], hi[t]), x);
+      }
+    }
+    float2 weights[4];
+    sparse_softmax<true>(scores, allowed, key_scale, value_scale, output, row_max, row_sum, weights);
+#pragma clang loop unroll_count(2)
+    for (uint d = 0; d < D / 32; ++d) {
+      const uint4 x = v0[d * 8 + fm], y = v1[d * 8 + fm];
+#pragma unroll
+      for (uint j = 0; j < 4; ++j) {
+        const char4 lo = as_type<char4>(x[j]), hi = as_type<char4>(y[j]);
+#pragma unroll
+        for (uint t = 0; t < Tokens; ++t) mma(output[d * 4 + j], half2(lo[t], hi[t]), weights[t]);
+      }
+    }
+    read += live;
+  }
+  sparse_store(partials, statistics, slot * (8 * SPLASH_ATTENTION_TILE_ROWS) + 8 * row + fn, fm, output,
+               row_max, row_sum);
+}
+
 // One part of a tile, Rows query rows x G heads from row first_row of the
 // tile on, over its split's run of its part's block list (`list`, `count`
 // entries), or with a null list over its history's blocks, as
@@ -673,45 +820,8 @@ __attribute__((always_inline)) inline void sparse_tile(
                                (position < anchor.y || ((ancestors.y >> min(position - anchor.y, 31u)) & 1u)));
       }
     }
-    float2 local_max(-INFINITY);
-#pragma unroll
-    for (uint s = 0; s < 4; ++s) {
-      float2 score = scores[s];
-      if constexpr (Quantized)
-        score *= key_scale[s];
-      score *= 0.0625f;
-      scores[s] = float2(allowed[s].x ? score.x : -INFINITY, allowed[s].y ? score.y : -INFINITY);
-      local_max = max(local_max, scores[s]);
-    }
-    local_max = max(local_max, simd_shuffle_xor(local_max, 2));
-    local_max = max(local_max, simd_shuffle_xor(local_max, 4));
-    local_max = max(local_max, simd_shuffle_xor(local_max, 16));
-    const float2 next_max = max(row_max, local_max);
-    float2 probability[4];
-    float2 local_sum(0.0f);
-#pragma unroll
-    for (uint s = 0; s < 4; ++s) {
-      probability[s] = float2(allowed[s].x ? fast::exp(scores[s].x - next_max.x) : 0.0f,
-                              allowed[s].y ? fast::exp(scores[s].y - next_max.y) : 0.0f);
-      local_sum += probability[s];
-    }
-    local_sum += simd_shuffle_xor(local_sum, 2);
-    local_sum += simd_shuffle_xor(local_sum, 4);
-    local_sum += simd_shuffle_xor(local_sum, 16);
-    const float2 scale(next_max.x == -INFINITY || next_max.x == row_max.x ? 1.0f : fast::exp(row_max.x - next_max.x),
-                       next_max.y == -INFINITY || next_max.y == row_max.y ? 1.0f : fast::exp(row_max.y - next_max.y));
-    row_sum = row_sum * scale + local_sum;
-    row_max = next_max;
-    if (simd_any(scale.x != 1.0f || scale.y != 1.0f)) {
-#pragma unroll
-      for (uint d = 0; d < 32; ++d)
-        output[d] *= scale;
-    }
     float2 weights[4];
-#pragma unroll
-    for (uint s = 0; s < 4; ++s)
-      weights[s] = float2(allowed[s].x ? float(bfloat(probability[s].x * value_scale[s])) : 0.0f,
-                          allowed[s].y ? float(bfloat(probability[s].y * value_scale[s])) : 0.0f);
+    sparse_softmax<Quantized>(scores, allowed, key_scale, value_scale, output, row_max, row_sum, weights);
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if constexpr (Packed) {
@@ -758,18 +868,6 @@ __attribute__((always_inline)) inline void sparse_tile(
 
   // The part's fused rows sit first_row x G rows into the tile's slot.
   const uint slot_row = first_row * G + row;
-  device float *target = partials + slot * M * D;
-#pragma unroll
-  for (uint d = 0; d < 32; ++d) {
-    target[slot_row * D + 8 * d + fm] = output[d].x;
-    target[(slot_row + 1) * D + 8 * d + fm] = output[d].y;
-  }
-  if (fm == 0) {
-    device float *stat = statistics + (slot * M + slot_row) * 2;
-    stat[0] = row_max.x;
-    stat[1] = row_sum.x;
-    stat[2] = row_max.y;
-    stat[3] = row_sum.y;
-  }
+  sparse_store(partials, statistics, slot * M + slot_row, fm, output, row_max, row_sum);
 }
 } // namespace q8sgf

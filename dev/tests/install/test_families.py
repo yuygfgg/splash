@@ -51,7 +51,6 @@ UNUSABLE = {
         "--loop-adapter",
     },
     "Qwen4-35B-A3B": {
-        "--disable-ane",
         "--ane-ffn-share",
         "--ane-ffn-minimum-rows",
         "--recalibrate-ane",

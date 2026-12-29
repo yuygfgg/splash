@@ -208,6 +208,7 @@ def option_report(engine_facts):
         engine = engine_facts[family.name]
         facts = engine | {
             "vision": family.vision,
+            "ane_prefill": engine["dense_ffn"] or family.name == "Qwen4-35B-A3B",
             "reasoning_switch": family.chat_format.reasoning_switch,
             "prompt_switches_reasoning": family.chat_format.prompt_switches_reasoning,
             "loops": family.loops,

@@ -169,9 +169,14 @@ static inline void gguf_repack_group(device const uchar *row, uint layout, uint 
       if (j == 0) gguf_copy_k_head(blk, meta);
       break;
     case GGUF_FMT_IQ4XS: {
-      for (uint l = 0; l < 16; ++l) { const uchar q = blk[8 + 16 * j + l]; lo[quant_slot(l)] = q & 15; lo[quant_slot(16 + l)] = q >> 4; }
-      gguf_store_bits(lo, 4, out0);
-      if (j == 0) for (uint i = 0; i < 8; ++i) meta[i] = blk[i];
+      // Each byte holds one code from each half of a group. Transpose the nibbles within each word.
+      // From low to high, swap positions (1,4) and (3,6), then (1,2) and (5,6).
+      uint4 q = *(device const packed_uint4 *)(blk + 8 + 16 * j);
+      const uint4 halves = (q ^ (q >> 12)) & 0x0000F0F0u;
+      q ^= halves ^ (halves << 12);
+      const uint4 pairs = (q ^ (q >> 4)) & 0x00F000F0u;
+      *(device uint4 *)out0 = q ^ pairs ^ (pairs << 4);
+      if (j == 0) *(device uint2 *)meta = *(device const uint2 *)blk;
       break;
     }
     case GGUF_FMT_Q6K: {

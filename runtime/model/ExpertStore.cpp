@@ -1325,9 +1325,10 @@ ExpertStore::~ExpertStore() = default;
 
 uint32_t ExpertStore::cycleRows() noexcept { return kCycleRows; }
 
-uint32_t ExpertStore::commandLoads() const noexcept {
+uint32_t ExpertStore::commandLoads(uint32_t reservedBuffers) const noexcept {
   // A buffer a round, one beside the first and one that reads ahead (addLoad), and 32 for the command's other steps.
-  return (metal::MetalBackend::kMaximumCommandBuffers - 32) / (impl_->rounds(SPLASH_PREFILL_TOKEN_BUDGET) + 2);
+  constexpr uint32_t available = metal::MetalBackend::kMaximumCommandBuffers - 32;
+  return (available - std::min(available, reservedBuffers)) / (impl_->rounds(SPLASH_PREFILL_TOKEN_BUDGET) + 2);
 }
 
 void ExpertStore::bind(uint32_t block, ops::BlockMoeWeights &weights) {
@@ -1390,6 +1391,7 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
     const auto nanoseconds = [](double seconds) { return uint64_t(seconds * 1e9); };
     times.pickup.add(nanoseconds(timing.pickupSeconds));
     times.work.add(nanoseconds(timing.workSeconds));
+    // TODO: Check Metal timestamps before recording resume times. Some M2 samples exceed the entire command.
     times.resume.add(nanoseconds(timing.resumeSeconds));
   };
   const auto startAhead = [impl = impl_] { impl->startAhead(); };

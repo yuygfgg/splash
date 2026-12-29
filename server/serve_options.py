@@ -1210,11 +1210,11 @@ SERVE_OPTIONS = (
         dict(
             action="store_true",
             default=False,
-            help="prefill on the GPU alone (default: a dense model's long "
-            "prompts also use the Neural Engine when that is faster)",
+            help="prefill on the GPU alone (by default, supported dense models "
+            "and Qwen4-35B-A3B on M1/M2 can also use the Neural Engine)",
         ),
         engine=EngineArgument("--ane", text=_spelled("off")),
-        needs="dense_ffn",
+        needs="ane_prefill",
     ),
     ServeOption(
         "--recalibrate-ane",

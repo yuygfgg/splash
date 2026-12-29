@@ -4,6 +4,8 @@
 #include "Checked.hpp"
 #include "GgufFormatReference.hpp"
 #include "LinearNumerics.hpp"
+#include "MoeFixture.hpp"
+#include "MoeStep.hpp"
 #include "NormReference.hpp"
 #include "TestBuffers.hpp"
 #include "TestFiles.hpp"
@@ -11,8 +13,10 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/AneFfn.h"
+#include "metal/abi/Lora.h"
 #include "metal/abi/QuantFormat.h"
 #include "ops/AneFfn.hpp"
+#include "ops/AneMixers.hpp"
 #include "ops/AneFfnMeasurement.hpp"
 #include "ops/Linear.hpp"
 
@@ -1200,6 +1204,158 @@ void surfacesFit(MetalBackend &backend, const Linear &linear) {
   section("surfaces: Muse Glimmer's program at 19 and 23 of 39 units compiles");
 }
 
+// The first run can see only resident experts. A later run sees all slots and runs the shared expert on the ANE.
+void sharedExpert(MetalBackend &backend) {
+  using namespace gguf_reference;
+  constexpr uint32_t hidden = 2048, intermediate = 512, rows = 2048, experts = 8, rank = MOE_LORA_RANK;
+  const MoeShape shape{.hiddenSize = hidden, .experts = experts, .expertsPerToken = 3,
+                       .expertIntermediateSize = intermediate, .expertLora = true};
+  const auto plan = MoE::plan(shape, rows, {.expertTile = MoeExpertTile::M32, .ggufTile = MoeGgufTile::Mma});
+  auto weights = moe_fixture::makeModel(backend, shape, {IQ4XS, IQ4XS, Q4K, Q80, Q80, Q80}, rng).weights;
+  const auto values = [&](uint32_t count, float scale) {
+    auto data = moe_fixture::activations(count, rng);
+    for (float &v : data) v *= scale;
+    return moe_fixture::bfloatBuffer(backend, data, "expert input");
+  };
+  weights.lora = {values(hidden * rank * 4, 0.02f), values((experts + 1) * intermediate * rank * 2, 0.02f),
+                  values((experts + 1) * intermediate * rank, 0.02f), values(hidden * rank * 2, 0.02f)};
+  struct Stream final : MoeExpertStream {
+    void addLoad(CommandGraph &, std::span<const MoeLoadPart>, uint32_t,
+                 const std::function<void()> &beside) const override { beside(); }
+    bool whole() const override { return false; }
+  } stream;
+  weights.stream = &stream;
+  weights.loadSlotTable = weights.slotTable;
+  weights.slotTable = model::residentExpertSlots(backend, experts);
+  for (uint32_t e = 1; e < experts; e += 2) static_cast<uint32_t *>(weights.slotTable.contents())[e] = MOE_SLOT_ABSENT;
+
+  moe_fixture::Buffers fixture;
+  moe_fixture::allocate(backend, fixture, plan);
+  auto &buffers = fixture.moe;
+  buffers.input = values(rows * hidden, 0.05f);
+  buffers.output = filled(backend, rows * hidden * sizeof(uint16_t), 0);
+  CommandGraph gpu;
+  test::addMoeStep(gpu, buffers, weights, plan);
+  run(backend, gpu);
+  const auto reference = buffers.output;
+
+  AneMixers split(backend, {});
+  split.begin();
+  if (!split.canShare(weights, plan, 1)) fail("shared expert was not eligible");
+  buffers.aneShared = &split;
+  buffers.output = filled(backend, rows * hidden * sizeof(uint16_t), 0);
+  CommandGraph graph;
+  MoE::addRouting(graph, buffers, weights, plan);
+  MoE::addRouted(graph, buffers, weights, plan);
+  static_cast<void>(split.commit(graph, {}).wait());
+  if (!split.finish() || split.served().evaluations != 2) fail("shared expert did not run both projections");
+  double norm = 0, error = 0;
+  for (uint32_t i = 0; i < rows * hidden; ++i) {
+    const double ref = bf16ToFloat(contents<uint16_t>(reference)[i]);
+    const double delta = bf16ToFloat(contents<uint16_t>(buffers.output)[i]) - ref;
+    norm += ref * ref;
+    error += delta * delta;
+  }
+  std::cout << "  shared expert: " << 100 * std::sqrt(error / norm) << "% RMS from GPU\n";
+  if (!(norm > 0 && std::sqrt(error / norm) <= kChunkRounding)) fail("shared expert disagrees with the GPU");
+}
+
+// Exercise both join destinations, unequal chunks, reuse of the staged weights and the GPU path after a fault.
+void mixers(MetalBackend &backend) {
+  using namespace gguf_reference;
+  if (!backend.capabilities().isApple7Or8()) return;
+  sharedExpert(backend);
+  constexpr uint32_t inputs = 2048, qkv = AneMixers::kChannels, gate = AneMixers::kGate, outputs = qkv + gate;
+  const Linear linear(backend.capabilities(), Int8Activations::Off, StepKind::Prefill);
+  const auto segment = [&](Fmt f, uint32_t width, uint32_t inputs, uint32_t offset) {
+    const auto packed = repack(f, makeNative(f, width, inputs, rng), width, inputs, nullptr);
+    auto s = QuantizedSegment::planes(f, width, inputs, upload(backend, packed.w0),
+                                      packed.w1.empty() ? MetalBuffer{} : upload(backend, packed.w1),
+                                      upload(backend, packed.meta));
+    s.columnOffset = offset;
+    return s;
+  };
+  Projection input(outputs, inputs, BlockWeights{{segment(IQ4XS, qkv, inputs, 0), segment(Q4K, gate, inputs, qkv)}});
+  Projection output(inputs, gate, BlockWeights{{segment(Q80, inputs, gate, 0)}});
+  const auto bf16 = [&](uint32_t count, float amplitude) {
+    std::vector<uint16_t> bits(count);
+    std::uniform_real_distribution<float> range(-amplitude, amplitude);
+    for (auto &value : bits) value = floatToBf16(range(rng));
+    return upload(backend, bits);
+  };
+  // Two input chunks, two outputs, three adapted inputs and two adapted outputs precede the fault.
+  ane::ProgramInstrumentation::arm({.poisonedEvaluation = 10});
+  AneMixers split(backend, {});
+  // The plan rounds the status buffer to one host page.
+  if (alignUp(split.allocatedBytes()) != AneMixers::plannedBytes()) fail("mixer memory differs from the plan");
+  const auto check = [&](const Projection &p, std::initializer_list<uint32_t> lengths, bool poisoned = false) {
+    const std::span<const uint32_t> sizes(lengths.begin(), lengths.size());
+    const bool offloaded = sizes.front() >= AneMixers::kMinimumRows && !split.retired();
+    const uint64_t before = split.served().evaluations;
+    const size_t count = sizes.size();
+    const bool pipeline = split.canPipeline(p, count);
+    std::vector<MetalBuffer> x(count), reference(count), result(count);
+    const LinearScratchSize size = linear.scratchSize(p.shape(), std::ranges::max(sizes));
+    const auto bytes = [&](uint64_t n) { return n ? filled(backend, n, 0) : MetalBuffer{}; };
+    const LinearScratch scratch{.input = bytes(size.input), .sums = bytes(size.sums), .partials = bytes(size.partials),
+                                .counters = bytes(size.counters), .loraDown = bytes(size.loraDown),
+                                .loraRows = bytes(size.loraRows)};
+    CommandGraph gpu, graph;
+    split.begin();
+    for (uint32_t i = 0; i < count; ++i) {
+      const auto plan = linear.plan(p, sizes[i]);
+      x[i] = bf16(plan.storageRows() * p.inputSize, 1.0f);
+      reference[i] = bytes(plan.storageRows() * p.outputSize * 2);
+      result[i] = bytes(plan.storageRows() * p.outputSize * 2);
+      linear.add(gpu, {.input = x[i], .output = reference[i], .scratch = scratch}, p, plan);
+      if (pipeline) split.prepare(graph, x[i], p, sizes[i], count);
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+      linear.add(graph, {.input = x[i], .output = result[i], .scratch = scratch, .aneMixers = &split},
+                 p, linear.plan(p, sizes[i]));
+      if (pipeline && i + 1 < count && split.add(graph, {}, output, linear.plan(output, sizes[i])))
+        fail("an output displaced a queued input");
+    }
+    run(backend, gpu);
+    static_cast<void>(split.commit(graph, {}).wait());
+    if (split.finish() == poisoned) fail("mixer did not report its result correctly");
+    if (poisoned) return;
+    if (split.served().evaluations - before != (offloaded ? count : 0)) fail("mixer evaluation count");
+    for (uint32_t i = 0; i < count; ++i) {
+      double error = 0, norm = 0;
+      for (uint32_t at = 0; at < sizes[i] * p.outputSize; ++at) {
+        const double ref = bf16ToFloat(contents<uint16_t>(reference[i])[at]);
+        const double delta = bf16ToFloat(contents<uint16_t>(result[i])[at]) - ref;
+        norm += ref * ref;
+        error += delta * delta;
+      }
+      const double tolerance = offloaded ? kChunkRounding : 0;
+      if (offloaded) std::cout << "  " << sizes[i] << " rows: " << 100.0 * std::sqrt(error / norm) << "% RMS from GPU\n";
+      if (!(norm > 0 && std::sqrt(error / norm) <= tolerance)) fail("mixer disagrees with the GPU");
+    }
+  };
+  check(input, {AneMixers::kMinimumRows - 1});
+  check(input, {2048, 513});
+  check(output, {512, 1057});
+  if (!split.release()) fail("idle mixer did not unload");
+  split.restore();
+  constexpr uint32_t rank = 32;
+  input.lora = {.rank = rank, .slots = 1,
+                .a = QuantizedSegment::rows(GGUF_FMT_BF16, rank, inputs, bf16(rank * inputs, 0.1f)),
+                .segments = {{bf16(qkv * rank, 0.1f), 0, qkv}, {{}, 0, gate}}};
+  output.lora = {.rank = rank, .slots = 1,
+                 .a = QuantizedSegment::rows(GGUF_FMT_BF16, rank, gate, bf16(rank * gate, 0.1f)),
+                 .segments = {{bf16(inputs * rank, 0.1f), 0, inputs}}};
+  check(input, {2048, 1024, 1533});
+  check(output, {2048, 1023});
+  if (split.served().commands != 4) fail("mixer command count");
+  check(output, {512}, true);
+  if (!split.retired()) fail("the mixer kept running after an infinite output");
+  check(input, {512});
+  check(output, {512});
+  section("mixer: split QKV, gate and output, LoRA, padding and recovery");
+}
+
 // The split of the MLX and the GGUF model over normalized rows of normal values, and the numerics of rows the ANE's
 // fp16 barely holds.
 void split(MetalBackend &backend) {
@@ -1446,8 +1602,8 @@ void program(MetalBackend &backend) {
 
 int main(int argc, char **argv) {
   const std::string_view mode = argc == 3 ? argv[2] : "";
-  if (mode != "kernels" && mode != "split" && mode != "faults" && mode != "program") {
-    std::cerr << "usage: ane-ffn METALLIB kernels|split|faults|program\n";
+  if (mode != "mixers" && mode != "kernels" && mode != "split" && mode != "faults" && mode != "program") {
+    std::cerr << "usage: ane-ffn METALLIB kernels|mixers|split|faults|program\n";
     return 2;
   }
   try {
@@ -1459,6 +1615,8 @@ int main(int argc, char **argv) {
       for (const uint32_t hidden : {kHidden, kMuseHidden}) inputs(backend, signs, sign, hidden);
       weights(backend, signs, sign);
       join(backend);
+    } else if (mode == "mixers") {
+      mixers(backend);
     } else if (mode == "split") {
       split(backend);
     } else if (mode == "faults") {

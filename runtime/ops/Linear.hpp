@@ -346,6 +346,8 @@ private:
   return trellisSumsOffset(rows, k, elementBytes) + rows * (k / block) * sizeof(float);
 }
 
+class AneMixers;
+
 // The plan defines which fields it uses.
 struct LinearBuffers final {
   metal::MetalBuffer input;
@@ -355,6 +357,7 @@ struct LinearBuffers final {
   LinearScratch scratch{};
   // A plan that reads a table prepares one unless this describes its input.
   PreparedInput prepared{};
+  AneMixers *aneMixers = nullptr;
 };
 
 // A selection among each row's `most` greatest logits of a head's first `tokens`.

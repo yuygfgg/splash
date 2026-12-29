@@ -116,6 +116,9 @@ constexpr inline bool moe_mma_split_format(uint32_t format, uint32_t tile_rows) 
 // beside the load.
 // A grouping for chained passes (ops::MoeConfig::chainedPasses) zeroes their
 // counters (MoeTileCount).
+// When all slots are ready, a separate projection can take the shared tiles at the end of the list.
+#define MOE_SHARED_DOWN_APART 1u
+#define MOE_SHARED_BOTH_APART 2u
 struct MoeGroupParams {
   uint32_t rows;
   uint32_t top_k;

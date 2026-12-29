@@ -301,6 +301,30 @@ SGF_SPARSE_SPLITS(nvfp4, _kv2_g8_vt, 2, 8, SplashKvNvfp4)
 #undef SGF_SPARSE_SPLIT
 #undef SGF_SPARSE_SPLIT_BODY
 
+// Long INT8 prefill with one split. Rows read their own selected blocks in register tiles.
+kernel void attention_q8_sparse_sgf_kv2_g8_vt_rows(
+    device const bfloat *queries [[buffer(0)]], device float *partials [[buffer(1)]],
+    device float *statistics [[buffer(2)]], device const SplashLaneRows *layout [[buffer(4)]],
+    device const uint *lists [[buffer(5)]], device const uint *counts [[buffer(6)]],
+    constant SplashAttentionParams &params [[buffer(8)]], constant ulong *page_tables [[buffer(9)]],
+    uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint Heads = 2, Group = 8, D = q8sgf::kSparseSgfDimension;
+  const uint s = splash_attention_sequence_of_tile(params, group.y);
+  constant SplashAttentionSequence &sequence = params.sequence[s];
+  const auto rows = splash_attention_rows(layout, params, s);
+  const uint head = group.x % Heads, part = group.x / Heads, tile_index = group.y - sequence.first_tile;
+  const auto tile = splash_attention_tile<Heads, Group, D>(params, sequence, rows, head, tile_index);
+  const uint row = part * SPLASH_ATTENTION_LIST_ROWS + sg;
+  if (!tile.active || row >= tile.active_rows) return;
+  const uint index = sequence.block_list + tile_index * SPLASH_SPARSE_PARTS + part;
+  threadgroup uint blocks[SPLASH_ATTENTION_LIST_ROWS][q8sgf::kRowBlockRing];
+  q8sgf::sparse_int8_row<Heads>(queries + tile.offset + row * Group * D, splash_attention_page_table(page_tables, params, s),
+                                params.kv, head, lists + ulong(index) * sequence.block_stride,
+                                min(counts[index], sequence.block_stride), tile.first_position + row, row, sg, lane,
+                                blocks[sg], partials, statistics, tile.first_slot);
+}
+
 // Combines the splits that took entries of the row's part's list, and writes
 // the row as the out-projection's input (splash_attention_output_row, gated
 // by its query head's gate in its packed row), with Table into its Table16

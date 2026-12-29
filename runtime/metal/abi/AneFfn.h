@@ -61,3 +61,15 @@ static_assert(sizeof(AneFfnRotateParams) == 4, "ANE FFN rotate parameters are 4 
 static_assert(sizeof(AneFfnPackParams) == 12, "ANE FFN pack parameters are 12 bytes");
 static_assert(sizeof(AneFfnWeightParams) == 28, "ANE FFN weight parameters are 28 bytes");
 static_assert(sizeof(AneFfnJoinParams) == 12, "ANE FFN join parameters are 12 bytes");
+
+// A mixer input projection reads two equal groups of hidden channels. Each group has its own ANE inputs.
+#define ANE_MIXER_WIDTH 1024u
+#define ANE_MIXER_WEIGHT_SCALE 16.0f
+
+struct AneMixerParams {
+  uint32_t rows;
+  uint32_t stride;  // ANE halves per channel
+  uint32_t output;  // GPU elements per token
+  uint32_t first;   // first output channel computed by the ANE
+};
+static_assert(sizeof(AneMixerParams) == 16, "ANE mixer parameters are 16 bytes");

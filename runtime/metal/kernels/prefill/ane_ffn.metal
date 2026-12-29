@@ -249,3 +249,83 @@ kernel void ane_ffn_join(device bfloat *output [[buffer(0)]],
     output[index] = bfloat(float(output[index]) + staged[position.x][j] * scale[j]);
   }
 }
+
+// A power of two keeps small GGUF weights above the ANE's fp16 subnormal range.
+kernel void ane_mixer_weights(device uchar *a [[buffer(0)]], device uchar *b [[buffer(1)]],
+                              device uchar *c [[buffer(2)]], device half4 *w0 [[buffer(3)]],
+                              device half4 *w1 [[buffer(4)]], constant uint2 &range [[buffer(5)]],
+                              uint2 p [[thread_position_in_grid]], uint2 grid [[threads_per_grid]]) {
+  // One thread reads four adjacent weights. Each ANE matmul consumes half of the input channels.
+  const uint width = grid.x / 2;
+  quant_format_switch(kFormat, [&](auto fmt) {
+    float v[4];
+    ane_ffn_gguf_values<decltype(fmt)>(v, a, b, c, grid.x / 8, range.x + p.y, p.x * 4);
+    device half4 *weights = p.x < width ? w0 : w1;
+    weights[p.y * range.y + p.x % width] = half4(float4(v[0], v[1], v[2], v[3]) * ANE_MIXER_WEIGHT_SCALE);
+  });
+}
+
+// Transpose one tile at a time. A short last chunk pads only the rows of the selected function.
+kernel void ane_mixer_input(device const bfloat *input [[buffer(0)]], device half *x0 [[buffer(1)]],
+                            device half *x1 [[buffer(2)]], constant AneMixerParams &p [[buffer(3)]],
+                            uint2 tile [[threadgroup_position_in_grid]], uint2 pos [[thread_position_in_threadgroup]],
+                            uint2 grid [[threadgroups_per_grid]]) {
+  const uint width = grid.x * ANE_FFN_TILE / 2;
+  threadgroup half staged[ANE_FFN_TILE][ANE_FFN_TILE + 1];
+  const uint base = tile.x * ANE_FFN_TILE, row = tile.y * ANE_FFN_TILE;
+  for (uint j = pos.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS)
+    staged[j][pos.x] = row + j < p.rows ? half(input[(row + j) * (2 * width) + base + pos.x]) : 0.h;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device half *dst = base < width ? x0 : x1;
+  for (uint j = pos.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS)
+    dst[(base % width + j) * p.stride + row + pos.x] = staged[pos.x][j];
+}
+
+template <typename T>
+kernel void ane_mixer_join(device const half *partial [[buffer(0)]], device T *output [[buffer(1)]],
+                           device atomic_uint *status [[buffer(2)]], constant AneMixerParams &p [[buffer(3)]],
+                           uint2 tile [[threadgroup_position_in_grid]], uint2 pos [[thread_position_in_threadgroup]]) {
+  threadgroup half staged[ANE_FFN_TILE][ANE_FFN_TILE + 1];
+  const uint base = tile.x * ANE_FFN_TILE, row = tile.y * ANE_FFN_TILE;
+  bool finite = true;
+  for (uint j = pos.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
+    const half value = partial[(base + j) * p.stride + row + pos.x];
+    finite &= row + pos.x >= p.rows || !ane_ffn_not_finite(value);
+    staged[j][pos.x] = value;
+  }
+  if (!finite) atomic_store_explicit(status, 1u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint j = pos.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS)
+    if (row + j < p.rows)
+      output[(row + j) * p.output + p.first + base + pos.x] = T(float(staged[pos.x][j]) / ANE_MIXER_WEIGHT_SCALE);
+}
+
+template [[host_name("ane_mixer_join_f32")]] kernel decltype(ane_mixer_join<float>) ane_mixer_join<float>;
+template [[host_name("ane_mixer_join_bf16")]] kernel decltype(ane_mixer_join<bfloat>) ane_mixer_join<bfloat>;
+
+// The host projection reads contiguous fp32 panels. Round weights to the same halves as the GPU MMA.
+kernel void mixer_host_weights(device uchar *a [[buffer(0)]], device uchar *b [[buffer(1)]],
+                               device uchar *c [[buffer(2)]], device float4 *weights [[buffer(3)]],
+                               uint2 pos [[thread_position_in_grid]], uint2 grid [[threads_per_grid]]) {
+  quant_format_switch(kFormat, [&](auto fmt) {
+    float v[4];
+    ane_ffn_gguf_values<decltype(fmt)>(v, a, b, c, grid.x / 8, pos.y, pos.x * 4);
+    weights[pos.y * grid.x + pos.x] = float4(half4(v[0], v[1], v[2], v[3]));
+  });
+}
+
+kernel void mixer_host_input(device const bfloat4 *x [[buffer(0)]], device float4 *panel [[buffer(1)]],
+                             uint2 pos [[thread_position_in_grid]], uint2 grid [[threads_per_grid]]) {
+  const uint index = pos.y * grid.x + pos.x;
+  panel[index] = float4(x[index]);
+}
+
+template <typename T>
+kernel void mixer_host_store(device const float4 *panel [[buffer(0)]], device T *output [[buffer(1)]],
+                             constant uint &stride [[buffer(2)]], uint2 pos [[thread_position_in_grid]],
+                             uint2 grid [[threads_per_grid]]) {
+  output[pos.y * (stride / 4) + pos.x] = T(panel[pos.y * grid.x + pos.x]);
+}
+
+template [[host_name("mixer_host_store_f32")]] kernel decltype(mixer_host_store<float4>) mixer_host_store<float4>;
+template [[host_name("mixer_host_store_bf16")]] kernel decltype(mixer_host_store<bfloat4>) mixer_host_store<bfloat4>;

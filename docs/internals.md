@@ -2169,11 +2169,13 @@ routed gate and up `A x` once per token. It retains the rank vectors in
 the combine destination across both passes of a streamed layer. The
 gate and up FP32 sums fit in the BF16 expert output buffer because the
 hidden size is four times the expert width. The activation kernel adds
-the two selected B products before SwiGLU. The down pass can then reuse
-the same buffer. For the down correction, the GPU sums the weighted
+the two selected B products before SwiGLU. Each lane reads and writes
+two adjacent columns of a token. The down pass can then reuse the same
+buffer. For the down correction, the GPU sums the weighted
 `A[e] x[e]` vectors before it multiplies by the common B. The shared
-expert has a separate vector and B. The combine kernel adds both
-corrections before it rounds the result to BF16.
+expert has a separate vector and B. In the combine kernel, each lane
+reuses the B values for four columns across two tokens. It adds both
+corrections in FP32 before it rounds the result to BF16.
 
 For a layer with only a shared expert update, Splash runs an additional
 dense FFN. It uses the dense projection code and reuses the combine
@@ -2290,6 +2292,17 @@ Flash-Next's in BF16), and then their values,
 into threadgroup memory for the MPP QK and PV of the page loop, and the
 softmax masks each row's tokens in blocks the row does not attend and past its
 causal end. A tile without a list attends every block of its history.
+
+On Apple7 and Apple8, a Qwen4 prompt with INT8 KV can read each row's
+blocks directly (`attention_q8_sparse_sgf_kv2_g8_vt_rows`). The dispatch
+must use one split. Each sequence must have a block list and more rows
+than a decode step can verify. Tree masks and block locations use the
+shared tile. Each simdgroup filters the list for one row and runs all
+eight query heads of one KV head. It reads eight selected blocks at a
+time, in list order. A final partial block still uses the causal mask.
+The row kernel and the shared tile use the same online softmax. The
+different grouping and accumulation order can change rounding.
+
 On Apple10 and Apple11 a prefill chunk runs kernels of its own
 (`kernels/common/sparse_chunk_tile.h`, `…_sparse_chunk…`), which keep the form
 of a dense chunk's (`chunk_attention_tile.h`): a part is the rows of one list
@@ -2365,6 +2378,47 @@ next. A command none of whose requests holds such a page encodes as without
 them.
 
 ## Neural Engine prefill
+
+### Qwen4 mixer projections
+
+On M1 and M2, Qwen4-35B-A3B can split a prefill chunk of 512 to 2,048 rows
+between the GPU and the Neural Engine (`runtime/ops/AneMixers.cpp`). The
+split requires unrotated GGUF planes and memory for the shared buffers.
+Use `--disable-ane` to run prefill on the GPU alone.
+
+The GPU unpacks the mixer weights once per layer of a group. The ANE computes
+the last 6,144 columns of each 8,192-column QKV or query projection in fp16.
+The query projection can run while the GPU selects attention blocks.
+
+In a GDN pipeline the GPU prepares the normalized rows for the group.
+The ANE computes the next chunk's input and all 4,096 gate columns while
+the GPU runs the current chunk's recurrence and output projection. With
+three or more chunks, the ANE also computes the first chunk's gate while
+the GPU prepares the other inputs.
+
+For each full 2,048-row chunk in this pipeline, Accelerate computes the
+first 2,048 QKV columns in fp32. The GPU prepares the input and weight
+matrices in shared memory. Accelerate reuses the weights across the group.
+The three matrices use 48 MiB in the split's memory budget. On shorter
+chunks or outside the pipeline, the GPU computes these columns.
+
+If no input is waiting, the ANE computes the last 1,024 of 2,048 columns
+of a GDN or attention output projection. The input and output projections
+reuse the same activation buffers. The GPU applies each LoRA update after
+both parts arrive.
+
+With a Tinker expert adapter, the ANE can also compute the shared
+expert's gate, up and down projections for 2,048 rows. The GPU computes
+the routed experts in parallel. It applies the gate and up updates before
+SwiGLU and the down update before the final sum. If experts stream from
+storage, the first chunk runs on the GPU during the load. Later chunks
+use the complete slot table. Decode stays on the GPU.
+
+The split can change rounding and generated tokens. If an evaluation fails
+or produces a nonfinite value, the GPU repeats the command. The split then
+stays off until the next engine start.
+
+### Dense feed-forward layers
 
 For dense targets, Splash can split each layer's FFN by intermediate
 channel (`runtime/ops/AneFfn.cpp`). Startup calibration finds the shortest

@@ -2,6 +2,7 @@
 
 #include "engine/MemoryPlan.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/AneMixers.hpp"
 #include "ops/AneFfnCalibration.hpp"
 
 #include <cstdint>
@@ -89,6 +90,7 @@ struct AneFfnStart final {
   uint32_t maxAneUnits = 0;
   std::optional<ops::ane_ffn::Calibration> calibration;
   RequestedContext requested;
+  std::unique_ptr<ops::AneMixers> mixers;
 };
 
 // Sets up a given split, else leaves it Pending for finishAneFfn. A failure leaves the GPU alone unless the start ends.

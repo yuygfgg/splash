@@ -23,6 +23,7 @@
 
 namespace splash::ops {
 class AneFfn;
+class AneMixers;
 } // namespace splash::ops
 
 namespace splash::model {
@@ -138,6 +139,7 @@ struct RuntimeContext final {
   bool joinsExperts = false;
   // For the deferred weights, which the memory budget counts from the start; empty takes the state storage's.
   metal::AllocationAdmission admitDeferred{};
+  ops::AneMixers *aneMixers = nullptr;
 };
 
 // The key measured step costs are kept under: all they depend on.
@@ -163,6 +165,8 @@ loadModel(metal::MetalBackend &backend,
                                         const ModelDescriptor &descriptor, const ModelLoadOptions &options);
 [[nodiscard]] QwenTargetGeometry targetGeometry(const LoadedModel &model);
 
+// Whether all mixer inputs use the block layout the ANE can share with the GPU.
+[[nodiscard]] bool supportsAneMixers(const LoadedModel &model);
 // The FFN layers of a target whose every layer's FFN is dense, else none.
 [[nodiscard]] std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model);
 // Runs `use` on a prefill arena allocated for the call: a full chunk's dense FFN buffers and the two hidden rows.

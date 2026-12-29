@@ -53,7 +53,7 @@ public:
   // A post norm is nonlinear in the whole output, so it runs once join() has added the ANE's part.
   enum class End : uint8_t { Residual, PostNorm };
   // The queue depth of the ANE's client: a command of more evaluations stalls on it and fails.
-  static constexpr uint32_t kMostInFlight = 127;
+  static constexpr uint32_t kMostInFlight = ane::Program::kMostInFlight;
   // A command's last layer runs on the GPU alone.
   [[nodiscard]] static constexpr bool fits(uint32_t layers, Steps steps) noexcept {
     return layers && uint64_t{layers - 1} * (steps == Steps::Two ? 2 : 1) <= kMostInFlight;

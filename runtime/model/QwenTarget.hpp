@@ -6,6 +6,7 @@
 #include "SpilledKvReads.hpp"
 #include "StateLayout.hpp"
 #include "WeightStore.hpp"
+#include "ops/AneMixers.hpp"
 #include "ops/GDN.hpp"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/LaneRows.hpp"
@@ -279,6 +280,7 @@ struct QwenTargetPrefillBuffers final {
   metal::MetalBuffer laneRows;
   ops::MoeScratch moe;
   metal::MetalBuffer transient;
+  ops::AneMixers *aneMixers = nullptr;
 
   [[nodiscard]] ops::PrefillFfnBuffers ffn() const {
     return {normalized, denseGateScratch, denseIntermediate, linearScratch};
@@ -580,21 +582,27 @@ protected:
       const bool joins = !joined.empty() && joined.size() < steps.size() && ffn && !ffn->sharedLora &&
                          std::ranges::all_of(steps, [](const Step &step) { return step.readRows.empty(); });
       const std::span<Step> runs = joins ? std::span<Step>(joined) : steps;
+      const bool streams = ffn && ffn->loads();
       std::vector<ops::MoeLoadPart> parts;
       for (size_t run = 0; ffn && run < runs.size(); ++run) {
         if (joins) runs[run].ffn = steps[run ? ends[run - 1] : 0].ffn;
+        // The first streamed run overlaps the host load. Subsequent runs see all routed slots at once.
+        auto *mixers = runs[run].buffers.aneMixers;
+        const bool eligible = mixers && !runs[run].ffn.lanes && (run || !streams) &&
+                              mixers->canShare(*ffn, *runs[run].moe, runs.size());
+        runs[run].ffn.aneShared = eligible ? mixers : nullptr;
         ops::MoE::addRouting(runs[run].graph, runs[run].ffn, *ffn, *runs[run].moe);
         parts.push_back({&runs[run].ffn, &*runs[run].moe});
       }
       if (steps.front().attentionLayer != attentionLayer)
         steps.front().spilled.layerEnd(steps.front().graph, attentionLayer);
-      const bool streams = ffn && ffn->loads();
       if (streams)
         ffn->stream->addLoad(steps.front().graph, parts, ffn->streamBlock, [&] {
           ops::MoE::addResident(runs.front().graph, runs.front().ffn, *ffn, *runs.front().moe);
         });
       for (size_t run = 0, at = 0; run < runs.size(); ++run) {
-        if (streams && run) ops::MoE::addResident(runs[run].graph, runs[run].ffn, *ffn, *runs[run].moe);
+        if (streams && run && !runs[run].ffn.aneShared)
+          ops::MoE::addResident(runs[run].graph, runs[run].ffn, *ffn, *runs[run].moe);
         if (ffn) layers.addPrefillExperts(runs[run], index);
         for (const size_t end = joins ? ends[run] : run + 1; !split && at < end; ++at) endLayer(at, index);
       }

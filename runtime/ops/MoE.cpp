@@ -6,6 +6,7 @@
 #include "metal/abi/Lora.h"
 #include "metal/abi/MoE.h"
 #include "metal/abi/TrellisMoe.h"
+#include "ops/AneMixers.hpp"
 #include "ops/BufferExtent.hpp"
 #include "ops/Trellis.hpp"
 
@@ -175,6 +176,13 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   const std::string kernel = plan.configuration().matrixTile
                                  ? "moe_expert_gguf_matrix"
                                  : (mma ? "moe_expert_gguf_mma_m" : "moe_expert_gguf_m") + std::to_string(plan.tileRows());
+  auto *shared = buffers.aneShared;
+  // With all routed slots available, the shared rows follow exactly top_k * rows routed rows.
+  const auto sharedRows = [&](const metal::MetalBuffer &buffer, uint32_t rowBytes) {
+    const uint64_t bytes = uint64_t{plan.rows()} * rowBytes;
+    return buffer.view(shape.expertsPerToken * bytes, bytes);
+  };
+  if (shared) shared->sharedGate(graph, buffers.input, weights);
   const std::string slices(compiledRouting(shape).slicesSuffix);
   const size_t gateUpOffset = range == MOE_TILES_LOADED     ? offsetof(MoeTileCount, loaded_gate_up_grid)
                               : range == MOE_TILES_RESIDENT ? offsetof(MoeTileCount, resident_gate_up_grid)
@@ -266,11 +274,22 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
                     {MOE_CONSTANT_FORMAT2, gateUpFormats[2]}, {MOE_CONSTANT_FORMAT3, gateUpFormats[3]}});
   graph.addresses(weights.chunks.planes());
   if (weights.lora) {
+    // With a separate shared expert the resident grid covers every tile, including the shared rows.
+    const size_t activationOffset = shared ? offsetof(MoeTileCount, resident_gate_up_grid) : gateUpOffset;
+    const metal::IndirectGrid activationGrid{scratch.tileCount, activationOffset};
+    if (shared) {
+      const auto products = sharedRows(scratch.expertOutput, 2 * intermediate * sizeof(float));
+      shared->join(graph, products, FloatOutput::Float32);
+    }
     // The down pass will overwrite only this range of products after SwiGLU consumes it.
     graph.add("lora_moe_activate",
               {scratch.expertOutput, buffers.output, weights.lora.gateUpB, scratch.tileDescriptors,
                scratch.tileCount, scratch.groupedRoutes, scratch.expertIntermediate},
-              gateUpParams, {group.gate_up_columns, tiles, 1}, gateUpGrid, {32, 1, 1});
+              gateUpParams, {group.gate_up_columns, tiles, 1}, activationGrid, {32, 1, 1});
+    if (shared) {
+      const auto rows = sharedRows(scratch.expertIntermediate, intermediate * sizeof(uint16_t));
+      shared->sharedDown(graph, rows, weights);
+    }
   }
   metal::BufferList downBuffers{scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount,
                                 down.shared.plane0, down.shared.plane1Slot(), down.shared.meta,
@@ -287,6 +306,10 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
                       {MOE_CONSTANT_DOWN_COLUMN_TILES, plan.configuration().downColumnTiles}});
   else graph.specialize({{MOE_CONSTANT_FORMAT0, downFormats[0]}, {MOE_CONSTANT_FORMAT1, downFormats[1]}});
   graph.addresses(weights.chunks.planes());
+  if (shared) {
+    const auto rows = sharedRows(scratch.expertOutput, hidden * sizeof(uint16_t));
+    shared->join(graph, rows, FloatOutput::BFloat16);
+  }
 }
 
 } // namespace
@@ -343,13 +366,16 @@ MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights, 
   };
   const bool split = !trellis && plan.configuration().ggufTile == MoeGgufTile::Mma && splits(weights.gate) &&
                      splits(weights.up);
+  const uint32_t apart = buffers.aneShared ? MOE_SHARED_BOTH_APART
+                         : combinesShared(plan, weights, buffers) ? MOE_SHARED_DOWN_APART
+                                                                  : 0u;
   MoeGroupParams group{plan.rows(), shape.expertsPerToken, plan.tileRows(), shape.experts,
                        shape.expertIntermediateSize /
                            (int8Runs(plan, weights).gateUp ? GGUF_PREFILL_INT8_GROUP : GGUF_STAGED_COLUMNS) *
                            (split ? MOE_MMA_SPLIT : 1),
                        shape.hiddenSize / GGUF_TILE_COLUMNS / plan.configuration().downColumnTiles,
-                       weights.loads() && !trellis, buffers.lanes,
-                       plan.configuration().chainedPasses && !trellis, combinesShared(plan, weights, buffers)};
+                       weights.loads() && !trellis && !buffers.aneShared, buffers.lanes,
+                       plan.configuration().chainedPasses && !trellis, apart};
   // A trellis threadgroup runs one output block of a tile; the gate and the up share a pass.
   if (trellis) {
     group.gate_up_columns = 2 * shape.expertIntermediateSize / TRELLIS_OUTPUT_BLOCK;
@@ -442,7 +468,7 @@ void MoE::addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
     graph.add("lora_moe_combine",
               {scratch.expertOutput, scratch.routeRows, scratch.routingWeights, residual, buffers.output, t,
                weights.lora.downB},
-              params, {shape.hiddenSize / 128, plan.rows(), 1}, {128, 1, 1});
+              params, {shape.hiddenSize / 128, (plan.rows() + 1) / 2, 1}, {32, 1, 1});
     return;
   }
   if (convolution) {
@@ -522,13 +548,14 @@ void MoE::addExpertOutputs(metal::CommandGraph &graph, const MoeBuffers &buffers
   const MoeGroupParams group = groupParams(plan, weights, buffers);
   if (weights.gate.routed.isTrellis()) {
     addTrellisExperts(graph, buffers, weights, plan);
-  } else if (weights.loads()) {
+  } else if (group.streamed) {
     addExperts(graph, buffers, weights, weights.loadSlotTable, plan, group, MOE_TILES_LOADED);
     // The passes of a store that has come to hold every expert.
     if (graph.preparesAlternates()) addExperts(graph, buffers, weights, weights.slotTable, plan, group, MOE_TILES_ALL);
   } else {
     if (!readsRouted8(plan, weights)) addGather(graph, buffers, plan);
-    addExperts(graph, buffers, weights, weights.slotTable, plan, group, MOE_TILES_ALL);
+    const auto &slots = weights.loads() ? weights.loadSlotTable : weights.slotTable;
+    addExperts(graph, buffers, weights, slots, plan, group, MOE_TILES_ALL);
     // The passes of a store that gives a chunk back.
     if (weights.stream && graph.preparesAlternates())
       addExperts(graph, buffers, weights, weights.loadSlotTable, plan, group, MOE_TILES_LOADED);

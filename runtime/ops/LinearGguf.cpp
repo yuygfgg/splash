@@ -1,4 +1,5 @@
 #include "Linear.hpp"
+#include "ops/AneMixers.hpp"
 
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
@@ -774,10 +775,13 @@ void Linear::addGgufPrefillMma(metal::CommandGraph &graph, const LinearBuffers &
   if (plan.destination() == FloatOutput::Float32 && p.planeInputs())
     throw std::invalid_argument("an fp32 prefill projection reads its planes' whole rows");
   const auto [partials, counters] = splitScratch(b, splits);
+  const auto split = b.aneMixers ? b.aneMixers->add(graph, b.input, p, plan) : AneMixers::Split{};
   for (const QuantizedSegment &s : p.blocks().segments) {
     metal::BufferList bindings{b.input, s.plane0, s.plane1Slot(), s.meta, b.output};
     const GgufPrefillMmaParams params{k, w.rows, n, s.columnOffset};
-    const uint32_t columnTiles = s.outputSize / GGUF_TILE_COLUMNS;
+    const uint32_t columns = split.gpuColumns(s);
+    if (!columns) continue;
+    const uint32_t columnTiles = columns / GGUF_TILE_COLUMNS;
     const std::string instance = kernelInstance(s.name() + "_" + epilogue, plan.destination());
     if (splits > 1) {
       bindings.insert(bindings.end(), {partials, counters, epilogueInput(b, w.epilogue)});
@@ -793,6 +797,7 @@ void Linear::addGgufPrefillMma(metal::CommandGraph &graph, const LinearBuffers &
     else
       graph.add("gguf_prefill_mma_" + instance, std::move(bindings), params, groups, {kMmaPrefillThreads, 1, 1});
   }
+  if (split) b.aneMixers->join(graph, b.output, plan.destination());
 }
 
 // The fp32 register kernels: an instance an epilogue, and a gate/up pair of one format as both tensors' partitions, the

@@ -75,6 +75,9 @@ private:
     uint32_t rangeFirst = 0;
     uint32_t rangeEnd = 0;
     PleStage stage{};
+    // The first chunk can prepare the entire group's mixer inputs. Later chunks then consume their own rows.
+    std::span<PrefillStep> group{};
+    bool mixed = false;
   };
   // A command's first chunk as the lead's rows and those behind it, over its own scratch; null without a lead.
   struct LeadParts;
@@ -82,6 +85,7 @@ private:
                                                      QwenPrefillLayers layers) const;
   // The final mix goes to hidden[1], or to a decode step's final hidden rows.
   void addPrefillBegin(PrefillStep &step) const;
+  [[nodiscard]] ops::PreparedInput mixerInput(PrefillStep &step, uint32_t index, const ops::Projection &p) const;
   void addPrefillLayer(PrefillStep &step, uint32_t index) const;
   // The PLE history after capture.row rows of a sequence that starts at `rowBegin` of the scratch.
   void addCaptureHistory(metal::CommandGraph &graph, const Qwen4Scratch &scratch, uint32_t rowBegin,

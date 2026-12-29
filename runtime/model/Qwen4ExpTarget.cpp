@@ -5,6 +5,7 @@
 #include "model/RuntimeArenas.hpp"
 #include "model/SparseRowStore.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/AneMixers.hpp"
 #include "ops/BlockIndexer.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/Lora.hpp"
@@ -275,6 +276,7 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
       steps.back().stage.ahead = steps_.readAhead(chunks);
     }
   }
+  if (steps.front().buffers.aneMixers) steps.front().group = steps;
   return addPrefillLayers(std::span(steps), *this, layers);
 }
 
@@ -346,6 +348,37 @@ bool Qwen4ExpTarget::defersMixer(const PrefillStep &step, uint32_t index) const 
   return step.outputRows() > HYPER_CONNECTION_NORM_STREAM_ROWS && defersCombine(step, index);
 }
 
+// Each chunk owns its normalized rows and injection weights. Mixing them together lets the ANE start the
+// next projection while the GPU runs the current chunk's recurrence. PLE must update the streams first.
+ops::PreparedInput Qwen4ExpTarget::mixerInput(PrefillStep &step, uint32_t index, const ops::Projection &p) const {
+  if (std::exchange(step.mixed, false)) return {};
+  const auto &layer = *applications_[index];
+  const auto mix = [&](PrefillStep &part, ops::LinearInput layout) {
+    return addMix(part, layer.mixerHyper, part.buffers.normalized, pendingBranches(part, index),
+                  part.scratch.weights, layout);
+  };
+  const auto eligible = [&](const PrefillStep &part) {
+    return ops::AneMixers::supports(linear(part).plan(p, part.rows));
+  };
+  auto *split = step.buffers.aneMixers;
+  if (step.group.empty() || layer.ple || !split->canPipeline(p, step.group.size()) ||
+      !std::ranges::all_of(step.group, eligible)) {
+    const auto plan = linear(step).plan(p, step.rows);
+    auto input = mix(step, plan.input());
+    // The indexer and the query projection both read these normalized rows.
+    if (split && layer.indexer && split->canPrepare(p, plan))
+      split->prepare(step.graph, step.buffers.normalized, p, step.rows);
+    return input;
+  }
+
+  for (PrefillStep &part : step.group) {
+    mix(part, ops::LinearInput::Plain);
+    split->prepare(step.graph, part.buffers.normalized, p, part.rows, step.group.size());
+    part.mixed = &part != &step;
+  }
+  return {};
+}
+
 void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   const Qwen4Scratch &h = step.scratch;
@@ -379,9 +412,7 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
   }
   std::visit(
       [&](const auto &mixer) {
-        const ops::PreparedInput input =
-            addMix(step, layer.mixerHyper, b.normalized, pendingBranches(step, index), h.weights,
-                   linear(step).plan(mixer.inputProjection, step.rows).input());
+        const auto input = mixerInput(step, index, mixer.inputProjection);
         // The mix just written is what the draft reads as the previous layer's output.
         if (geometry_.draftReadsNextMix && index) addDraftCapture(step, index - 1, b.normalized);
         planOutputRows(step, index);
