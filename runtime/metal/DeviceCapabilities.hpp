@@ -17,9 +17,10 @@ enum class GpuClass : uint8_t { Apple7, Apple9, Apple10, Apple11 };
 
 struct DeviceCapabilities {
     std::string deviceName = "unknown";
-    // MACOS_MIN_VERSION in the Makefile.
-    static constexpr uint32_t kMinimumMacosMajor = 26;
-    static constexpr uint32_t kMinimumMacosMinor = 4;
+    // The Apple7/8 kernels this build compiles with the macOS 26.1 SDK target
+    // macOS 15, so the engine runs on Sequoia as well as on Tahoe.
+    static constexpr uint32_t kMinimumMacosMajor = 15;
+    static constexpr uint32_t kMinimumMacosMinor = 0;
     uint32_t macosMajor = 0;
     uint32_t macosMinor = 0;
     uint32_t macosPatch = 0;

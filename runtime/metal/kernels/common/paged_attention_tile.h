@@ -326,6 +326,9 @@ template <uint D> struct SplashQ4PageValues {
   }
 };
 
+// Local backport: this MPP tile is the Metal 4 path (shared/paged_attention.metal).
+// Metal 3.2 builds use the Apple7/8 simdgroup tile in paged_attention_sgf.h.
+#if __METAL_VERSION__ >= 400
 // Its fused rows form one contiguous M x D tensor of queries. INT8 codes live in the threadgroup's own partials slot,
 // so that is written only after the last page.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim,
@@ -502,6 +505,7 @@ inline void splash_paged_attention_tile(
     statistics[(slot * M + thread_index) * 2 + 1] = row_sum[thread_index];
   }
 }
+#endif
 
 // The sink of a fused row's query head or, without sinks, a logit below every score.
 template <uint QueryHeadsPerKVHead> inline float splash_row_sink(uint) { return -INFINITY; }

@@ -2,6 +2,9 @@
 #include "metal/kernels/common/paged_attention_tile.h"
 #include "metal/kernels/common/paged_attention_sgf.h"
 
+// Local backport: the MPP splits below are the Metal 4 path. Apple7/8 use
+// the simdgroup splits further down, so a Metal 3.2 build leaves them out.
+#if __METAL_VERSION__ >= 400
 // A decode step's split binds its tree rows; a prompt's binds any buffer in their place, unread.
 
 // KV heads vary first, then the places of the dispatch's list (SplashAttentionSplits).
@@ -37,6 +40,7 @@ inline void splash_attention_split_phase(
       tile.first_slot + split, scores, probabilities, row_max, row_sum, previous_scale, rescale,
       splash_attention_tree(params, sequence, rows, tree, tile.first_position), thread_index, stage);
 }
+#endif
 
 // Reduce: a threadgroup of HeadDim threads per fused row of a tile, group.z
 // the dispatch's tile, which writes the row as the out-projection's input
@@ -73,6 +77,7 @@ inline void splash_attention_reduce_phase(
       group.x * QueryHeadsPerKVHead + fused_row % QueryHeadsPerKVHead, thread_index, place.writes, pairs);
 }
 
+#if __METAL_VERSION__ >= 400
 #define PAGED_ATTENTION_SPLIT(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries)                 \
   kernel void Name(                                                                                           \
       device bfloat *queries [[buffer(0)]],                                                                   \
@@ -109,6 +114,7 @@ SPLASH_ATTENTION_DENSE_GEOMETRIES(PAGED_ATTENTION_SPLITS)
 #undef PAGED_ATTENTION_SPLITS
 PAGED_ATTENTION_SPLIT(attention_q4_split_kv2_g16_d128, 2, 16, 128, 0, SplashKvQ4, false)
 #undef PAGED_ATTENTION_SPLIT
+#endif
 
 // Apple7/8 register tile (paged_attention_sgf.h): the bindings, grid and
 // split list of the split above (SplashAttentionSplits, page tables through

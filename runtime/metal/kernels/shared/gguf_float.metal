@@ -185,6 +185,9 @@ GGUF_QUANTIZED_EMBEDDING_FORMATS(GGUF_FLOAT_NATIVE)
 #undef GGUF_FLOAT_NATIVE
 #undef GGUF_FLOAT_KERNEL
 
+// Local backport: the neural-accelerator kernels below use MPP matmul2d
+// (Metal 4, Apple10/11). Apple7/8 run the simdgroup-matrix kernels above.
+#if __METAL_VERSION__ >= 400
 // The same on the neural accelerator, whose matmul takes bf16: an F32 weight splits into three bf16 parts that sum
 // to it exactly. The hi part accumulates apart, as the accelerator's sums are a few ulps off.
 namespace gguf_float_na {
@@ -379,3 +382,4 @@ GGUF_FLOAT_NA_BF16_KERNEL(gguf_float_na_bf16_f32, float)
 GGUF_QUANTIZED_EMBEDDING_FORMATS(GGUF_FLOAT_NA_NATIVE)
 #undef GGUF_FLOAT_NA_NATIVE
 #undef GGUF_FLOAT_NA_KERNEL
+#endif

@@ -1,8 +1,23 @@
+# macOS 15 (Sequoia) build: upstream targets macOS 26.4 with Metal 4.0.
+# Systems older than macOS 26 build the Apple7/8 (M1/M2) Metal 3.2 kernels
+# instead with the Command Line Tools' clang/SDK 26.1 and Apple's standalone
+# Metal toolchain 32023.830. See dev/build-macos15.sh and README-MACOS15.md.
+# Set SPLASH_METAL32=0 to force the upstream build, 1 to force this one.
+SPLASH_METAL32 ?= $(shell [ "$$(sw_vers -productVersion | cut -d. -f1)" -lt 26 ] && echo 1 || echo 0)
 XCRUN := xcrun
 CXX := $(XCRUN) -sdk macosx clang++
 METAL := $(XCRUN) -sdk macosx metal
 METALLIB := $(XCRUN) -sdk macosx metallib
 AR := $(XCRUN) -sdk macosx ar
+ifeq ($(SPLASH_METAL32),1)
+DEVELOPER_DIR := /Library/Developer/CommandLineTools
+export DEVELOPER_DIR
+SPLASH_METAL_TOOLCHAIN ?= $(HOME)/Library/Developer/SplashMetalToolchain
+SPLASH_CLT_SDK ?= /Library/Developer/CommandLineTools/SDKs/MacOSX26.1.sdk
+METAL := $(SPLASH_METAL_TOOLCHAIN)/bin/metal
+METALLIB := $(SPLASH_METAL_TOOLCHAIN)/bin/metallib
+export PATH := $(SPLASH_METAL_TOOLCHAIN)/bin:$(PATH)
+endif
 SYSTEM_NAME := $(shell uname -s)
 SYSTEM_ARCH := $(shell uname -m)
 VENV := .venv
@@ -50,6 +65,11 @@ PRODUCTION_KERNEL_SOURCES := $(sort $(wildcard \
 	runtime/metal/kernels/prefill/*.metal \
 	runtime/metal/kernels/decode/*.metal \
 	runtime/metal/kernels/shared/*.metal))
+ifeq ($(SPLASH_METAL32),1)
+# The Metal 3.2 compiler cannot build the MPP (Metal 4) kernels used by
+# Apple9+ GPUs; the Apple7/8 paths have their own simdgroup-matrix kernels.
+PRODUCTION_KERNEL_SOURCES := $(sort $(shell cat dev/compat/metal32-kernels.txt))
+endif
 PRODUCTION_KERNEL_NAMES := \
 	$(patsubst runtime/metal/kernels/%.metal,%,$(PRODUCTION_KERNEL_SOURCES))
 PRODUCTION_AIRS := $(addprefix $(METAL_BUILD)/, \
@@ -59,10 +79,18 @@ KERNEL_HEADERS := $(sort $(wildcard runtime/metal/abi/*.h \
 # macOS 26.4 is the tested floor: the engine refuses older systems at
 # startup, and every binary and metallib records it. The MPP kernels need
 # macOS 26.2 or newer, and MPP chooses its code path by this target.
+# The macOS 15 build targets 15.0 with Metal 3.2 so its metallib loads there.
+ifeq ($(SPLASH_METAL32),1)
+MACOS_MIN_VERSION := 15.0
+MACOS_TARGET_FLAG := -mmacosx-version-min=$(MACOS_MIN_VERSION)
+PROD_METALFLAGS := -std=metal3.2 -O3 -Wall -Wextra -Werror -Wno-c++17-extensions \
+	-Iruntime -Idev/compat/metal3.2 -isysroot $(SPLASH_CLT_SDK) $(MACOS_TARGET_FLAG)
+else
 MACOS_MIN_VERSION := 26.4
 MACOS_TARGET_FLAG := -mmacosx-version-min=$(MACOS_MIN_VERSION)
 PROD_METALFLAGS := -std=metal4.0 -O3 -Wall -Wextra -Werror -Iruntime \
 	$(MACOS_TARGET_FLAG)
+endif
 ENGINE_CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -Werror -Iruntime \
 	$(MACOS_TARGET_FLAG)
 ENGINE_OBJCXXFLAGS := $(ENGINE_CXXFLAGS) -fobjc-arc
@@ -107,7 +135,11 @@ platform-check:
 	}
 	@for tool in clang++ metal metallib; do \
 		"$(XCRUN)" -sdk macosx -f "$$tool" >/dev/null 2>&1 || { \
-			echo "error: Xcode with Metal tools is required (missing $$tool)" >&2; \
+			if [ "$(SPLASH_METAL32)" = 1 ] && [ "$$tool" != clang++ ]; then \
+				echo "error: Metal toolchain 32023.830 is required at $(SPLASH_METAL_TOOLCHAIN)" >&2; \
+			else \
+				echo "error: Xcode with Metal tools is required (missing $$tool)" >&2; \
+			fi; \
 			exit 1; \
 		}; \
 	done

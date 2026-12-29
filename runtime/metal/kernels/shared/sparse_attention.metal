@@ -110,6 +110,9 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
           splash_sparse_list_count(counts, stride, index, first_position, active_rows)};
 }
 
+// Local backport: the MPP splits below are the Metal 4 path; Apple7/8 use
+// the simdgroup (_sgf) splits further down.
+#if __METAL_VERSION__ >= 400
 // group.x = (split * Parts + part) * Heads + head, and group.y is the dispatch's tile. One dimension, as a grid of KV
 // heads by splits is slower at most counts.
 #define SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, Located,        \
@@ -201,6 +204,7 @@ SPARSE_SPLITS(nvfp4, _kv2_g8_vt, 2, 8, 256, SplashKvNvfp4)
 #undef SPARSE_LOCATED_SPLIT
 #undef SPARSE_SPLIT
 #undef SPARSE_SPLIT_BODY
+#endif
 
 // Apple7/8 register tile (sparse_attention_sgf.h): the bindings and grid of
 // the splits above, a part's Rows x G fused rows in simdgroups of eight

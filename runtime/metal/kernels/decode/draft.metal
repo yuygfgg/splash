@@ -184,6 +184,9 @@ kernel void draft_context_window_commit(
                       at, lane);
 }
 
+// Local backport: the MPP split is the Metal 4 path for newer GPUs. Apple7/8
+// below run the simdgroup (_k64) split, so a Metal 3.2 build skips this block.
+#if __METAL_VERSION__ >= 400
 // Live ring tiles are dealt round-robin, the last split adds the current rows, and partials stay unnormalized fp32.
 template <uint Rows, bool Causal>
 inline void draft_attention_split_phase(
@@ -428,6 +431,7 @@ inline void draft_attention_split_phase(
     partial[M * D + M + thread_index] = row_sum[thread_index];
   }
 }
+#endif
 
 // Combines the splits in fixed order, so the result does not depend on which finished first; output
 // is [proposal row][query head][dim].
@@ -540,6 +544,7 @@ SPLASH_DRAFT_ATTENTION_QKV(draft_attention_qkv_e5, SPLASH_DRAFT_QUERY_HEADS, SPL
 SPLASH_DRAFT_ATTENTION_QKV(draft_attention_qkv_r16_e5, SPLASH_DRAFT_QUERY_HEADS, SPLASH_DRAFT_KV_HEADS,
                            SPLASH_DRAFT_LONG_QUERY_ROWS, RmsEpsilonE5)
 
+#if __METAL_VERSION__ >= 400
 // Grid {query groups, lanes, splits}; the partials follow the grouped queries.
 template <uint QHeads, uint KVHeads, ulong Rows, bool Causal>
 inline void draft_attention_split_body(
@@ -597,6 +602,7 @@ inline void draft_attention_split_body(
         queries, keys, values, query_keys, query_values, params, group,        \
         thread_index, lane, simd_group, workspace);                            \
   }
+#endif
 
 // Apple7/8's split, on simdgroup matrix operations: four simdgroups, blocks of eight rows (DraftAttentionTile::K64).
 template <uint QHeads, uint KVHeads, bool Causal>
@@ -647,9 +653,13 @@ inline void draft_attention_sgf_split_body(
         lane, simd_group, query_stage);                                        \
   }
 
+#if __METAL_VERSION__ >= 400
 #define SPLASH_DRAFT_ATTENTION_SPLIT_ROWS(name, q, kv, rows)                  \
   SPLASH_DRAFT_ATTENTION_SPLIT(name, q, kv, rows, false)                       \
   SPLASH_DRAFT_ATTENTION_SPLIT(name##_causal, q, kv, rows, true)
+#else
+#define SPLASH_DRAFT_ATTENTION_SPLIT_ROWS(name, q, kv, rows)
+#endif
 #define SPLASH_DRAFT_ATTENTION_SPLIT_PAIR(q, kv, suffix, kv_suffix)           \
   SPLASH_DRAFT_ATTENTION_SGF_SPLIT(draft_attention_bf16_split##suffix##_k64,   \
                                    q, kv, false)                               \

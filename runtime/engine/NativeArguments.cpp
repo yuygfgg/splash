@@ -1,8 +1,11 @@
 #include "engine/NativeArguments.hpp"
 #include "Supervision.hpp"
 
+#include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <optional>
@@ -39,9 +42,18 @@ uint32_t parseMaxImagePatches(std::string_view value) {
 }
 
 bool parseFinite(std::string_view value, double &result) {
-  const char *end = value.data() + value.size();
-  auto parsed = std::from_chars(value.data(), end, result);
-  return parsed.ec == std::errc{} && parsed.ptr == end && std::isfinite(result);
+  // libc++'s floating-point from_chars needs macOS 26; strtod does the same
+  // job on every system this build targets.
+  if (value.empty() || std::isspace(static_cast<unsigned char>(value.front())))
+    return false;
+  const std::string text(value);
+  char *end = nullptr;
+  errno = 0;
+  const double parsed = std::strtod(text.c_str(), &end);
+  if (errno == ERANGE || end != text.c_str() + text.size() || !std::isfinite(parsed))
+    return false;
+  result = parsed;
+  return true;
 }
 
 double parseIdleRelease(std::string_view value) {

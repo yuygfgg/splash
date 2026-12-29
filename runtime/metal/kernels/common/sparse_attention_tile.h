@@ -259,6 +259,9 @@ inline void splash_sparse_softmax_lane(
   }
 }
 
+// Local backport: the MPP tile below is the Metal 4 path. Apple7/8 use the
+// simdgroup tile in sparse_attention_sgf.h, which shares this file's helpers.
+#if __METAL_VERSION__ >= 400
 // `list` is null for the whole history. Entries past the history count as none, so that no list makes the tile read
 // past its page table. A Located tile takes `locations`.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim,
@@ -449,3 +452,4 @@ inline void splash_sparse_attention_tile(
     statistics[(part + thread_index) * 2 + 1] = scratch.row_sum[thread_index];
   }
 }
+#endif

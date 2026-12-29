@@ -417,6 +417,9 @@ inline void indexer_load_index(threadgroup bfloat *tile_k, device const SplashKv
   }
 }
 
+// Local backport: the MPP score/select kernels are the Metal 4 path (Apple9+).
+// Apple7/8 use the register-product (_sgf) and _apple7 kernels in this file.
+#if __METAL_VERSION__ >= 400
 // Fills products[(row * kHeads + head) * kScoreBlocks + key]. Aliased: `products` shares memory with `tile_k`, so a
 // barrier must separate the read from the store.
 template <uint Rows, bool Aliased, typename Queries>
@@ -437,6 +440,7 @@ inline void indexer_tile_products(Queries queries, threadgroup bfloat *tile_k, t
   dots.store(pt.template slice<N, M>(0, 0));
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
+#endif
 
 template <uint Rows>
 inline void indexer_store_scores(threadgroup const float *products, device float *scores, uint row_offset,
@@ -489,6 +493,7 @@ inline uint2 indexer_step_run(uint steps, uint group, uint groups) {
   return uint2(min(steps, group * per), min(steps, group * per + per));
 }
 
+#if __METAL_VERSION__ >= 400
 // Unless Aliased, the next step's keys overwrite nothing still read.
 template <uint Rows, uint Parts, bool Aliased, typename Queries>
 inline void indexer_score_steps(Queries queries, threadgroup bfloat *tile_k, threadgroup float *products,
@@ -544,6 +549,7 @@ kernel void block_indexer_score_small(device bfloat *queries [[buffer(0)]],
   indexer_score_steps<kScoreRows, 1, true>(tile.q, tile.k, tile.products, index_table, p.index_offset, scores, row0,
                                            rows, p.score_stride, run, complete, tid);
 }
+#endif
 
 // Codes block b's key at b and head h of row r at score_stride + r * kHeads + h; `limits` bound a group's keys.
 kernel void block_indexer_code(
@@ -585,6 +591,7 @@ inline float indexer_code_unit(float2 limit, float4 scales) {
   return max(64.0f * limit.x * dot(scales, 1.0f), FLT_MIN);
 }
 
+#if __METAL_VERSION__ >= 400
 kernel void block_indexer_score_codes(
     device int8_t *codes [[buffer(0)]], device const float *scales [[buffer(1)]],
     device const float2 *limits [[buffer(2)]], device half *scores [[buffer(3)]],
@@ -633,7 +640,9 @@ kernel void block_indexer_score_codes(
     }
   }
 }
+#endif
 
+#if __METAL_VERSION__ >= 400
 // The grid's last threadgroup scores the blocks that the rows' own paths complete; the others score the index's
 // blocks before the anchor.
 template <uint TileRows>
@@ -697,6 +706,7 @@ static_assert(SPLASH_TARGET_VERIFY_ROWS <= kScoreBlocks, "the last tile holds a 
 INDEXER_SCORE_TREE_KERNEL(block_indexer_score_tree, kScoreRows)
 INDEXER_SCORE_TREE_KERNEL(block_indexer_score_tree16, SPLASH_TARGET_VERIFY_ROWS)
 #undef INDEXER_SCORE_TREE_KERNEL
+#endif
 
 // A bfloat widened to exact fp32, in threadgroup or device memory.
 inline float indexer_widen(threadgroup const bfloat *value) {
@@ -1123,6 +1133,7 @@ kernel void block_indexer_select(device const float *scores [[buffer(0)]],
                                      lane, sg);
 }
 
+#if __METAL_VERSION__ >= 400
 // Ranks blocks by the codes' scores and, where four deviations of their error reach the threshold, by bf16 ones.
 kernel void block_indexer_select_codes(
     device const half *scores [[buffer(0)]], device uint *mask [[buffer(1)]], device bfloat *queries [[buffer(2)]],
@@ -1238,6 +1249,7 @@ kernel void block_indexer_select_codes(
                                      p.top_blocks - atomic_load_explicit(&certain, memory_order_relaxed), bits, x, tid,
                                      lane, sg);
 }
+#endif
 
 constant constexpr uint kShardThreads = BLOCK_INDEXER_SELECT_SHARD_THREADS;
 constant constexpr uint kShardBins = BLOCK_INDEXER_SELECT_HIST_BINS;
