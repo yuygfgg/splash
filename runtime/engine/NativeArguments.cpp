@@ -202,6 +202,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
                                                  : model::TableFileCache::Off;
     } else if (option == "--expert-memory") {
       resources.expertMemory = parseStreamedSetting(option, value);
+    } else if (apple7Or8 && option == "--expert-predictor") {
+      if (value.empty()) throw UsageError("--expert-predictor requires a .q4pred file");
+      resources.expertPredictor = std::filesystem::absolute(std::filesystem::path(value));
     } else if (option == "--expert-file-cache") {
       resources.expertFileCache = isFirst("on", "off");
     } else if (option == "--sparse-kv-memory") {
@@ -281,6 +284,11 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
     throw UsageError("--cache-dir requires --persistent-cache on");
   resources.modelRoot = requireModelRoot(argv[2]);
   model::ModelDescriptor inspected = inspectModel(resources.modelRoot, loopAdapter);
+  if (!resources.expertPredictor.empty()) {
+    const auto *layout = std::get_if<model::Qwen4ExpLayout>(&inspected.target);
+    if (!layout || *layout != model::kQwen4_35BLayout)
+      throw UsageError("--expert-predictor requires Qwen4-35B-A3B without a loop adapter");
+  }
   result.maxContext = parseLimit<uint32_t>("MAX_CONTEXT", argv[3]);
   try {
     resources.model = model::servedFor(std::move(inspected), result.maxContext);

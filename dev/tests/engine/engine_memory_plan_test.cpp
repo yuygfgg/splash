@@ -1723,20 +1723,28 @@ void testContextBoundNames() {
 void testDeviceValidationNamesTheMacosFloor() {
   require(!device().validationError(),
           "the reference device reported a validation error");
+  for (uint32_t family : {7u, 8u}) {
+    DeviceCapabilities minimum = device();
+    minimum.appleGpuFamily = family;
+    minimum.macosMajor = 15;
+    minimum.macosMinor = 0;
+    require(!minimum.validationError(), "an M1 or M2 on macOS 15.0 was refused");
+  }
   DeviceCapabilities older = device();
-  older.macosMinor = 3;
-  require(older.validationError().value_or("") == "macos_26_4_required",
-          "macOS 26.3 was not refused with the macOS reason");
+  older.macosMajor = 14;
+  older.macosMinor = 7;
+  require(older.validationError().value_or("") == "macos_15_0_required",
+          "macOS 14.7 was not refused with the macOS reason");
   // The operating system is checked before the device.
-  older.appleGpuFamily = 8;
-  require(older.validationError().value_or("") == "macos_26_4_required",
+  older.appleGpuFamily = 6;
+  require(older.validationError().value_or("") == "macos_15_0_required",
           "an older macOS did not take precedence over the device's reason");
-  require(older.macosVersion() == "26.3.0",
+  require(older.macosVersion() == "14.7.0",
           "the macOS version string is not major.minor.patch");
   DeviceCapabilities unknown = device();
   unknown.macosMajor = 0;
   unknown.macosMinor = 0;
-  require(unknown.validationError().value_or("") == "macos_26_4_required",
+  require(unknown.validationError().value_or("") == "macos_15_0_required",
           "an unknown macOS version was accepted");
   DeviceCapabilities newer = device();
   newer.macosMajor = 27;
@@ -1757,7 +1765,7 @@ void testDeviceValidationMessageNamesWhatTheMacHas() {
   require(!device().validationMessage(),
           "the reference device has a validation message");
   const std::string needs =
-      "Splash needs Apple GPU family 7 or newer (M1 or later) on macOS 26.4 "
+      "Splash needs Apple GPU family 7 or newer (M1 or later) on macOS 15.0 "
       "or newer; this Mac has ";
   DeviceCapabilities a13 = device();
   a13.deviceName = "Apple A13";
@@ -1768,11 +1776,12 @@ void testDeviceValidationMessageNamesWhatTheMacHas() {
                       "(apple_gpu_family_7_required)",
           "a family-6 GPU was not named against the family required");
   DeviceCapabilities older = device();
-  older.macosMinor = 3;
+  older.macosMajor = 14;
+  older.macosMinor = 7;
   require(older.validationMessage().value_or("") ==
-              "Splash needs Apple GPU family 9 or newer (M3 or later) on macOS 26.4 "
-              "or newer; this Mac has test (Apple GPU family 9) on macOS 26.3.0 "
-                      "(macos_26_4_required)",
+              "Splash needs Apple GPU family 9 or newer (M3 or later) on macOS 15.0 "
+              "or newer; this Mac has test (Apple GPU family 9) on macOS 14.7.0 "
+                      "(macos_15_0_required)",
           "an older macOS was not named against the macOS required");
 }
 

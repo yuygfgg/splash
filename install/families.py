@@ -212,6 +212,7 @@ def option_report(engine_facts):
             "reasoning_switch": family.chat_format.reasoning_switch,
             "prompt_switches_reasoning": family.chat_format.prompt_switches_reasoning,
             "loops": family.loops,
+            "expert_predictor": family.name == "Qwen4-35B-A3B",
         }
         report[family.name] = {
             "unusable": [flag for flag, fact in needs.items() if not facts[fact]],

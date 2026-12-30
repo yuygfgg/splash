@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[3]
 # engine's facts of its layout and the family's release give them.
 UNUSABLE = {
     "Qwen3.8-27B": {
+        "--expert-predictor",
         "--expert-memory",
         "--expert-file-cache",
         "--ple-memory",
@@ -24,6 +25,7 @@ UNUSABLE = {
         "--loop-adapter",
     },
     "Qwen3.6-35B-A3B": {
+        "--expert-predictor",
         "--ple-memory",
         "--ple-file-cache",
         "--sparse-kv-memory",
@@ -34,6 +36,7 @@ UNUSABLE = {
         "--loop-adapter",
     },
     "Qwen3.5-122B-A10B": {
+        "--expert-predictor",
         "--ple-memory",
         "--ple-file-cache",
         "--sparse-kv-memory",
@@ -44,6 +47,7 @@ UNUSABLE = {
         "--loop-adapter",
     },
     "Qwen3.8-Flash-Next": {
+        "--expert-predictor",
         "--disable-ane",
         "--ane-ffn-share",
         "--ane-ffn-minimum-rows",
@@ -56,6 +60,7 @@ UNUSABLE = {
         "--recalibrate-ane",
     },
     "Flint": {
+        "--expert-predictor",
         "--language-only",
         "--state-format",
         "--cached-states",
@@ -74,6 +79,7 @@ UNUSABLE = {
     },
     # The template tells the model its effort, but the model opens its reasoning itself.
     "Inkling-2-Mini": {
+        "--expert-predictor",
         "--state-format",
         "--cached-states",
         "--ple-memory",
@@ -88,6 +94,7 @@ UNUSABLE = {
     },
     # The same, in a message to itself.
     "Muse-Glimmer-1.5-30B": {
+        "--expert-predictor",
         "--expert-memory",
         "--expert-file-cache",
         "--state-format",

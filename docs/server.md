@@ -200,7 +200,7 @@ Zsh after `compinit`, or `install/completions/splash.fish` for fish.
 Completion suggests commands, the models in `install/suggested-models.tsv`
 (the list the desktop app offers too) and installed models, a GGUF's
 `OWNER/REPO:VARIANT` included, without network access. It also completes local
-paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
+paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora`, `--expert-predictor` and
 `--chat-template-file`.
 
 ## Server configuration
@@ -235,6 +235,7 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: read the PLE n-gram table from the SSD through a host row cache of this size, e.g. `2G`; `off` loads the whole table, 28.8 GB of Flash-Next's IQ4_NL GGUF and 11.5 GB of Qwen4-35B-A3B's. Auto streams it through a cache of at most the rows of a 128K-token prompt, less where memory is short. See [PLE table streaming](#ple-table-streaming). |
 | `--ple-file-cache` | `auto` | A streamed PLE table (Qwen3.8-Flash-Next, Qwen4-35B-A3B), MLX or GGUF: `on` reads its rows through the macOS file cache while macOS reports normal memory pressure, `auto` only a table with separate code, scale and bias planes on a Mac of 48 GB or more, while its file cache is also above its floor, and as `off` otherwise, so that a row read before, by this server or an earlier one, is a copy of its kept pages instead of SSD reads (three a row of an MLX checkpoint, one of a GGUF); the pages are outside `--max-memory`, macOS takes them back as other file pages, and they are dropped under memory pressure. `off` reads every row uncached. See [PLE table streaming](#ple-table-streaming). |
 | `--expert-memory` | Auto | MoE targets: the memory routed experts keep, e.g. `16G`; they stream through a store of exactly this size, which neither grows nor gives memory back, and read the other experts from the SSD when a step routes them; a size that holds every expert, or `off`, loads them all. Auto loads them all where memory holds them, else gives them what the context leaves, given back down to their floor while requests need it. See [streamed experts](#streamed-experts). |
+| `--expert-predictor FILE` | Off | Use a local Q4PR0002 predictor to prefetch [streamed experts](#streamed-experts) for Qwen4-35B-A3B on M1 and M2. |
 | `--expert-file-cache` | `off` | Streamed routed experts (a MoE target under `--expert-memory` auto or a size): `on` reads the experts a decode step waits for through the macOS file cache while macOS reports normal memory pressure, so that an expert read before, by this server or an earlier one, is a copy of its kept pages instead of an SSD read; read-ahead and prefill read uncached, as with `off`. The pages are outside `--max-memory`, can approach the size of the expert files, macOS takes them back as other file pages, and they are dropped under memory pressure. A read that finds no page can take longer than an uncached one. See [streamed experts](#streamed-experts). |
 | `--sparse-kv-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for the KV blocks read back from the SSD for requests whose KV is there, e.g. `1200M`; never below its floor; auto takes the memory the history staging already sets aside. See [KV on the SSD](#kv-on-the-ssd). |
 | `--idle-release` | `10m` | Time without a request before the engine unwires its memory and frees the weights, its steps' scratch and the prefix cache's memory, writing the cache to the SSD cache first; the next request restores the weights and the scratch and reads back what it reuses. Without the SSD cache, or where it takes no more writes, the cache is dropped and the next turn prefills it again. `off` keeps all of it, though `POST /v1/memory/release` still frees the weights, the scratch and the cache. The state buffers a burst of requests leaves idle go back after 10 s without a request, whatever this is set to ([memory rules](internals.md#memory-rules)). See [weight loading](internals.md#weight-loading). |
@@ -865,6 +866,24 @@ of each format mix and every expert of a layer whose mix no other layer shares;
 the engine refuses a SIZE below that, and `--expert-memory off` loads every
 expert, as a SIZE that holds them all does.
 
+On M1 and M2, `--expert-predictor FILE` enables experimental AMX prediction
+for Qwen4-35B-A3B. Download a rank-128 or rank-256
+[Q4PR0002 predictor](https://huggingface.co/vanDaniel/qwen4-35b-a3b-neon-predictors)
+and pass the local path to the server.
+
+```sh
+./splash serve --model 'unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS' --language-only \
+  --expert-predictor /path/to/qwen4_ud_q4km_r256_l5.q4pred
+```
+
+Use the same file with or without a LoRA adapter. Loop adapters are unsupported.
+The predictor uses about 24.6 MiB at rank 128 or 48.9 MiB at rank 256 from the
+expert store. It runs only for single-lane decode with streamed experts.
+It combines two predictions for the next layer and requests up to two missing
+experts. The GPU router still selects the experts to execute. Leave this option
+off if most experts already fit in memory. Fewer reads may save little time
+when decode rarely waits for the SSD.
+
 - Each MoE layer of a command loads the experts its rows route that are not
   resident: after the layer's routing, a host step of the command claims
   slots for them, recycled by adaptive replacement (ARC: the experts decode
@@ -929,9 +948,9 @@ expert, as a SIZE that holds them all does.
   GGUF), its experts and PLE table streamed by default on a Mac that cannot
   hold its 104 GB.
 - While the GPU repacks a round or runs a layer, the next round's experts or
-  the next block's likely experts are read ahead: those the next block's
-  router picks from this block's input in a load of a cycle's rows; after the
-  last repack of a load that routes nearly every expert of its block, one more
+  the next block's likely experts are read ahead. By default, a cycle uses
+  the next block's router on this block's input to predict those experts.
+  After the last repack of a load that routes nearly every expert of its block, one more
   host step reads as many of the next block's as the staging holds. A load takes the read-ahead over without
   waiting for its reads of experts it does not route unless the round needs
   their staging places, and a read ahead of an

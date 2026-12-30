@@ -603,6 +603,34 @@ int streamedExperts(MetalBackend &backend, const MoeShape &shape, const std::fil
   return failures;
 }
 
+// Only one block and the first row's routes fit. Repeat that row across several
+// tiles so a long prompt can identify the experts the first decode step needs.
+void streamedPromptReuse(MetalBackend &backend, const std::filesystem::path &directory) {
+  const MoeShape &shape = kShapes[0];
+  std::mt19937 rng(213);
+  const Model m = makeModel(backend, shape, Q4K, true, rng);
+  ExpertFile file(m, directory / "experts.bin");
+  const uint32_t slots = shape.experts + shape.expertsPerToken;
+  ExpertStore store(backend, file.blocks, shape, storeOptions(arenaBytes(m, slots) + kSpareBytes, file.blocks, shape));
+  growToCap(store);
+  Buffers b;
+  freshRows(backend, b, shape, rng);
+  for (uint32_t row = 1; row < kRaggedChunkRows / 2; ++row)
+    std::copy_n(b.input.begin(), shape.hiddenSize, b.input.begin() + row * shape.hiddenSize);
+  b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
+  const StepPlan chunk = prefillStep(backend, shape, kRaggedChunkRows);
+  std::array<BlockMoeWeights, 2> blocks{m.weights, m.weights};
+  for (uint32_t i = 0; i < blocks.size(); ++i) {
+    store.bind(i, blocks[i]);
+    static_cast<void>(runWeights(backend, blocks[i], b, chunk));
+  }
+  require(store.stats().resident == slots, "prompt reuse fixture did not fill the store");
+  const StepPlan decode = decodeStep(backend, shape, 1);
+  const auto want = runWeights(backend, m.weights, b, decode);
+  require(runWeights(backend, blocks[0], b, decode) == want, "prompt reuse changed the decode output");
+  require(store.stats().uses[1].read == 0, "the next block evicted the prompt's most used experts");
+}
+
 // Long chunks recycle each other's experts before those a decode step routed, which then reads nothing again.
 int streamedChunkOrder(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
   std::mt19937 rng(213);
@@ -2242,6 +2270,7 @@ int main(int argc, const char *argv[]) {
       int failures = 0;
       splitFloorFileCache(backend, directory.path());
       checkStoreAllocation(backend, directory.path());
+      streamedPromptReuse(backend, directory.path());
       for (const MoeShape &shape : kShapes) {
         printf("%u experts, top %u, hidden %u, %u wide:\n", shape.experts, shape.expertsPerToken, shape.hiddenSize,
                shape.expertIntermediateSize);

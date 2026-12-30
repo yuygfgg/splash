@@ -892,6 +892,11 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
   split_release(counter, tid);
 }
 
+template <bool Pair, class F = FmtQ4K, class Out>
+__attribute__((always_inline)) inline void
+eight_rows(device const float *values, device const float *sums, device uchar *w0, device uchar *m0, device uchar *w1,
+           device uchar *m1, device Out *out, device coherent(device) float *partials, device atomic_uint *counters,
+           const GgufDecodeParams p, uint2 tg, uint tid, uint sg, uint lane, threadgroup uint *arrival);
 } // namespace gguf_sg
 
 // Table16F for `lanes` eight-row tiles of `width` inputs: one simdgroup per (span, row).
@@ -926,6 +931,11 @@ kernel void decode_linear_gguf_prepare_f(device const bfloat *input [[buffer(0)]
     threadgroup gguf_sg::LutPair<F, true> lut[gguf_sg::kLutEntries<F, true>];                                   \
     threadgroup gguf_sg::Coef<F> coefs[gguf_sg::kCoefs<F, true>];                                               \
     threadgroup uint arrival;                                                                                   \
+    if constexpr (L == 1 && is_same_v<F, FmtQ5K> && (EP == GGUF_DECODE_PLAIN || EP == GGUF_DECODE_FLOAT32)) {  \
+      gguf_sg::eight_rows<false, F>(table, sums, w0, meta, w1, meta, out, partials, counters, p, tg, tid, sg,    \
+                                    lane, &arrival);                                                             \
+      return;                                                                                                   \
+    }                                                                                                           \
     gguf_sg::lut_table<F, true>(lut, tid, GGUF_REGISTER_THREADS);                                               \
     gguf_sg::decode<F, L, true, is_same_v<Out, float>>(table, sums, w0, w1, meta,                               \
                                                        reinterpret_cast<device bfloat *>(out), partials, counters, \
@@ -999,7 +1009,7 @@ QUANT_REGISTER_FORMATS(GGUF_SGF_FUSED)
 #undef GGUF_SGF_FUSED
 #undef GGUF_SGF_FUSED_KERNEL
 
-// Q4_K at up to eight rows on Apple7/8 (LinearConfig::eightRowQ4k): the register tile's MMA and rounding with less
+// Q4_K and Q5_K at up to eight rows on Apple7/8: the register tile's MMA and rounding with less
 // around it. A header's scale and min codes are read as half subnormals, two to a mask, so they take no integer
 // conversion, coefficient staging or its barriers, and the loop unrolls two of a header's eight groups, which keeps
 // fewer registers live than all of them.
@@ -1012,11 +1022,14 @@ template <uint Count, class Fn> __attribute__((always_inline)) inline void repea
 inline half2 code_pair(uint bytes, uint odd) { return as_type<half2>((odd ? bytes >> 8 : bytes) & 0x003f003fu); }
 
 // N fragments of eight columns; a gate/up pair's even ones are the gate's (w[0], meta[0]) and its odd ones the up's.
-template <bool Pair, class Out>
+// Single Q5_K projections use w1 for the fifth bits and share Q4_K's header and tile layout.
+template <bool Pair, class F, class Out>
 __attribute__((always_inline)) inline void
 eight_rows(device const float *values, device const float *sums, device uchar *w0, device uchar *m0, device uchar *w1,
            device uchar *m1, device Out *out, device coherent(device) float *partials, device atomic_uint *counters,
            const GgufDecodeParams p, uint2 tg, uint tid, uint sg, uint lane, threadgroup uint *arrival) {
+  constexpr bool five = is_same_v<F, FmtQ5K>;
+  static_assert(!Pair || !five, "the paired tile takes two single-plane tensors");
   constexpr uint Columns = Pair ? 1 : 2, Step = 2, N = 2, Row = QUANT_TILE_ROWS;
   device const vec<float, 8> *table = reinterpret_cast<device const vec<float, 8> *>(values);
   device const float2 *s32 = reinterpret_cast<device const float2 *>(sums + table16_sums32_offset(p.input_size));
@@ -1028,7 +1041,7 @@ eight_rows(device const float *values, device const float *sums, device uchar *w
   uint codeAt[N], metaAt[N];
   repeat<N>([&](uint t) {
     const uint col = column(t), tile = col / Row * units;
-    codeAt[t] = (tile * 8 * Row + col % Row) * 4 + c;
+    codeAt[t] = tile * 8 * Row + col % Row;
     metaAt[t] = tile * Row + col % Row;
   });
   float2 acc[N] = {};
@@ -1037,7 +1050,7 @@ eight_rows(device const float *values, device const float *sums, device uchar *w
     uint scale[N][2], low[N][2];
     repeat<N>([&](uint t) {
       const uint4 h = reinterpret_cast<device const uint4 *>(Pair && t % 2 ? m1 : m0)[metaAt[t] + block * Row];
-      dm[t] = float2(as_type<half2>(h.x)) * float2(0x1p48f, -0x1p24f);
+      dm[t] = float2(as_type<half2>(h.x)) * float2(five ? 0x1p24f : 0x1p48f, -0x1p24f);
       scale[t][0] = h.y;
       scale[t][1] = ((h.y >> 2) & 0x30303030u) | (h.w & 0x0f0f0f0fu);
       low[t][0] = h.z;
@@ -1048,19 +1061,27 @@ eight_rows(device const float *values, device const float *sums, device uchar *w
       repeat<Step>([&](uint j) __attribute__((always_inline)) {
         const uint group = block * 8 + from + j;
         const vec<float, 8> x = table[(group * 8 + l.fm) * 4 + c];
-        uint w[N];
+        typename F::Chunk w[N];
         repeat<N>([&](uint t) {
-          w[t] = reinterpret_cast<device const uint *>(Pair && t % 2 ? w1 : w0)[codeAt[t] + group * Row * 4];
+          const ulong at = codeAt[t] + group * Row;
+          w[t] = F::loadChunk((Pair && t % 2 ? w1 : w0) + at * F::P0, w1 + at * F::P1, c);
         });
         float2 dot[N] = {};
         repeat<4>([&](uint f) __attribute__((always_inline)) {
           const float2 b = reinterpret_cast<thread const float2 *>(&x)[f];
-          repeat<N>([&](uint t) { sgmatrix::mma_mixed(dot[t], nibble_subnormal(w[t], f), b); });
+          repeat<N>([&](uint t) {
+            if constexpr (five) sgmatrix::mma_mixed(dot[t], nibble_operand(w[t], f), b);
+            else sgmatrix::mma_mixed(dot[t], nibble_subnormal(w[t], f), b);
+          });
         });
         const float2 sum = s32[group * 4 + c];
         repeat<N>([&](uint t) {
-          acc[t] = fma(dot[t], dm[t].x * float(code_pair(scale[t][0], j & 1)[j / 2]), acc[t]);
-          acc[t] = fma(sum, dm[t].y * float(code_pair(low[t][0], j & 1)[j / 2]), acc[t]);
+          const float s = dm[t].x * float(code_pair(scale[t][0], j & 1)[j / 2]);
+          const float m = dm[t].y * float(code_pair(low[t][0], j & 1)[j / 2]);
+          // Match coefficient() and decode() in order, including both roundings of the Q5_K min.
+          const float bias = five ? fma(64.0f, s, fma(-128.0f, s, m)) : m;
+          acc[t] = fma(dot[t], five ? 64.0f * s : s, acc[t]);
+          acc[t] = fma(sum, bias, acc[t]);
         });
       });
       const bool high = from + Step == 4;

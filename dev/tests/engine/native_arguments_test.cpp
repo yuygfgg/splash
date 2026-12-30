@@ -32,17 +32,18 @@ using splash::test::require;
 std::filesystem::path modelConfigs;
 
 // A model directory the engine accepts: the target and draft directories and
-// the assembly's record and configurations of an MLX Qwen3.8-27B.
+// the assembly's record and configurations of an MLX checkpoint.
 class ModelDirectory final {
 public:
-  ModelDirectory() {
+  explicit ModelDirectory(std::string name = "Qwen3.8-27B", std::string family = "qwen3.8-27b",
+                          std::string config = "config.json") {
     for (const char *directory : {"target", "draft"})
       std::filesystem::create_directory(path() / directory);
     test::writeFile(path() / "model.json",
-                    R"({"version":1,"model":"mlx-community/Qwen3.8-27B-4bit",)"
+                    R"({"version":1,"model":"mlx-community/)" + name + R"(-4bit",)"
                     R"("target_format":"mlx-affine","vision_format":"none"})");
-    const std::filesystem::path configs = modelConfigs / "qwen3.8-27b";
-    std::filesystem::copy_file(configs / "config.json", path() / "config.json");
+    const std::filesystem::path configs = modelConfigs / family;
+    std::filesystem::copy_file(configs / config, path() / "config.json");
     std::filesystem::copy_file(configs / "draft" / "config.json", path() / "draft" / "config.json");
   }
 
@@ -258,6 +259,7 @@ void testServerCommandLines(const char *path) {
            read.contendedPrefillRows == meant.contendedPrefillRows &&
            a.pleMemory == b.pleMemory && a.pleFileCache == b.pleFileCache &&
            a.expertMemory == b.expertMemory && a.expertFileCache == b.expertFileCache &&
+           a.expertPredictor == b.expertPredictor &&
            a.sparseKvMemory == b.sparseKvMemory && a.kvSpillAlways == b.kvSpillAlways &&
            a.verifyRows == b.verifyRows && a.int8Activations == b.int8Activations &&
            a.weights == b.weights && a.lanes == b.lanes;
@@ -367,6 +369,14 @@ void testStreamedMemoryAndSpill() {
           "--kv-spill always was not read");
 }
 
+void testExpertPredictor() {
+  const ModelDirectory model("Qwen4-35B-A3B", "qwen4-35b-a3b", "mlx-config.json");
+  require(parse(model, {"auto", "auto"}).resources.expertPredictor.empty(), "enabled expert prediction by default");
+  const auto read = parse(model, {"auto", "auto", "--expert-predictor", "weights.q4pred"});
+  require(read.resources.expertPredictor == std::filesystem::absolute("weights.q4pred"),
+          "lost the expert predictor path");
+}
+
 // A command line the server never writes is refused with what is wrong.
 void testRefusals() {
   const ModelDirectory model;
@@ -375,6 +385,8 @@ void testRefusals() {
     rejects([&] { static_cast<void>(parse(model, arguments)); }, expected,
             "the engine read a command line it must refuse");
   };
+  refuses({"auto", "auto", "--expert-predictor"}, "--expert-predictor requires a .q4pred file");
+  refuses({"auto", "auto", "--expert-predictor", "weights.q4pred"}, "--expert-predictor requires Qwen4-35B-A3B");
   refuses({"auto", "auto", "--kv-format", "fp16"},
           "--kv-format requires int8, bf16, nvfp4 or q4_gs32_zpf16");
   // An option's missing value fails its check.
@@ -550,6 +562,7 @@ int main(int argc, char **argv) {
     testContendedPrefillRows();
     testPleFileCacheDefault();
     testStreamedMemoryAndSpill();
+    testExpertPredictor();
     testRefusals();
     testARelaunchKeepsItsFirstEnginesMaxContext();
     std::cout << "native arguments tests passed\n";

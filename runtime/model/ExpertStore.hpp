@@ -12,6 +12,7 @@
 #include "ops/MoE.hpp"
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -44,6 +45,8 @@ struct ExpertStoreOptions final {
   uint64_t loanBytes = 0;
   // Keep demand reads of small decode steps as reclaimable system file pages, outside memoryBytes.
   bool fileCache = false;
+  // Optional Q4PR0002 file. The packed predictor shares the store's memory budget.
+  std::filesystem::path predictor;
 };
 
 class ExpertStore final : public ops::MoeExpertStream, public WeightMemory {

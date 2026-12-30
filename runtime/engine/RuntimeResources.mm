@@ -6,6 +6,7 @@
 #include "engine/DiskLabels.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/PagedAttention.h"
+#include "model/ExpertPredictor.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "model/WeightStore.hpp"
@@ -702,6 +703,11 @@ ModelFiles readModelFiles(metal::MetalBackend &backend, const RuntimeResourcesCo
                                            {.streamExperts = true,
                                             .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off,
                                             .weights = config.weights});
+  if (!config.expertPredictor.empty()) {
+    const uint64_t bytes = model::ExpertPredictor::requiredBytes(config.expertPredictor);
+    files.weights.expertMinimumBytes += bytes;
+    files.weights.expertWholeStoreBytes += bytes;
+  }
   // A table that may stream goes through its smallest row cache here.
   files.target = model::plannedTarget(
       backend, config.modelRoot, config.model,
@@ -1017,12 +1023,15 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                .expertLentBytes = stores.expertLentBytes,
                                .expertFloorShare = stores.expertFloorShare,
                                .expertFileCache = config.expertFileCache,
+                               .expertPredictor = config.expertPredictor,
                                .readers = readers,
                                .weights = config.weights,
                                .verifyRows = config.verifyRows,
                                .lanes = config.lanes,
                                .adapter = files.weights.adapter});
     requireLoadedModel(loaded);
+    if (!config.expertPredictor.empty() && !loaded.expertStore())
+      logLine("Skipping --expert-predictor because all experts load with their layers.");
     const std::chrono::duration<double> loading = AwakeClock::now() - started;
     logLine("Weights loaded in ", std::fixed, std::setprecision(2), loading.count(), " s.");
   } catch (const model::WeightStoreError &error) {

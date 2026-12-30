@@ -53,6 +53,7 @@ struct ModelLoadOptions final {
   uint64_t expertLentBytes = 0;
   double expertFloorShare = 1.0;
   bool expertFileCache = false;
+  std::filesystem::path expertPredictor;
   std::shared_ptr<SsdReaders> readers;
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
   VerifyRows verifyRows = VerifyRows::Auto;

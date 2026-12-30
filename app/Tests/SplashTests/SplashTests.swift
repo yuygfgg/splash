@@ -158,6 +158,20 @@ struct ServeSettingsTests {
         #expect(!options.usable(by: Self.moe).serveArguments(model: "a/b", options: LaunchOption.options(apple7Or8: true)).contains("--ane-ffn-share"))
     }
 
+    @Test func sendsExpertPredictorOnlyForCompatibleStarts() {
+        let flag = "--expert-predictor", path = "/tmp/weights with spaces.q4pred"
+        let supported = LaunchOption.options(apple7Or8: true)
+        var settings = ServeSettings(values: [flag: path])
+        #expect(Array(settings.serveArguments(model: "a/b", options: supported).suffix(2)) == [flag, path])
+        #expect(!settings.serveArguments(model: "a/b", options: LaunchOption.options(apple7Or8: false)).contains(flag))
+        #expect(!settings.usable(by: .unknown).serveArguments(model: "a/b", options: supported).contains(flag))
+        settings["--expert-memory"] = "off"
+        #expect(!settings.serveArguments(model: "a/b", options: supported).contains(flag))
+        settings["--expert-memory"] = nil
+        settings["--loop-adapter"] = "/tmp/loop"
+        #expect(!settings.serveArguments(model: "a/b", options: supported).contains(flag))
+    }
+
     /// An option the others leave no effect says what it lacks.
     @Test func aDimmedOptionSaysWhatItNeeds() {
         let off = ServeSettings(values: ["--max-cache-disk": "0", "--language-only": "true", "--disable-ane": "true"])
@@ -181,16 +195,16 @@ struct ServeSettingsTests {
 
     /// Flint's options, as the runtime reports its family: no vision, recurrent state, PLE table,
     /// sparse KV, Neural Engine or thinking switch.
-    static let flint = ModelFamily(unusable: ["--language-only", "--state-format", "--cached-states", "--ple-memory", "--ple-file-cache", "--sparse-kv-memory",
+    static let flint = ModelFamily(unusable: ["--expert-predictor", "--language-only", "--state-format", "--cached-states", "--ple-memory", "--ple-file-cache", "--sparse-kv-memory",
                                               "--disable-ane", "--recalibrate-ane", "--ane-ffn-share", "--ane-ffn-minimum-rows", "--max-image-pixels", "--default-reasoning-effort",
                                               "--strict-thinking"],
                                    contextTokens: 262_144, maxContextTokens: 262_144)
-    static let moe = ModelFamily(unusable: ["--ple-memory", "--ple-file-cache", "--sparse-kv-memory", "--disable-ane", "--recalibrate-ane",
+    static let moe = ModelFamily(unusable: ["--expert-predictor", "--ple-memory", "--ple-file-cache", "--sparse-kv-memory", "--disable-ane", "--recalibrate-ane",
                                              "--ane-ffn-share", "--ane-ffn-minimum-rows"],
                                  contextTokens: 262_144, maxContextTokens: 1_010_000)
     /// Inkling 2's options, as the runtime reports its family: no recurrent state, PLE table,
     /// sparse KV, Neural Engine or thinking switch.
-    static let inkling = ModelFamily(unusable: ["--state-format", "--cached-states", "--ple-memory", "--ple-file-cache", "--sparse-kv-memory",
+    static let inkling = ModelFamily(unusable: ["--expert-predictor", "--state-format", "--cached-states", "--ple-memory", "--ple-file-cache", "--sparse-kv-memory",
                                                 "--disable-ane", "--recalibrate-ane", "--strict-thinking"],
                                      contextTokens: 1_010_000, maxContextTokens: 1_010_000)
 

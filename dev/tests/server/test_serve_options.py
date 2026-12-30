@@ -226,6 +226,14 @@ OPTIONS = {
         },
         ("0", "bad", "-2G"),
     ),
+    "--expert-predictor": values(
+        "--expert-predictor",
+        {
+            "/srv/weights.q4pred": Path("/srv/weights.q4pred"),
+            "~/expert.q4pred": Path.home() / "expert.q4pred",
+        },
+        ("", " "),
+    ),
     "--expert-file-cache": values(
         "--expert-file-cache",
         {"off": "off", "on": "on"},
@@ -450,7 +458,7 @@ class ServeOptionsTests(unittest.TestCase):
                 args = parse(required)
                 self.assertIsNone(args.prefill_bound_ms)
                 self.assertNotIn("--prefill-bound-ms", serve_options.serve_argv(args))
-                for flag in ("--prefill-mode=full", "--ane-ffn-share=0.5"):
+                for flag in ("--prefill-mode=full", "--ane-ffn-share=0.5", "--expert-predictor=test.q4pred"):
                     self.assertIn(
                         "unrecognized arguments", self.refuse(parse, [*required, flag])
                     )

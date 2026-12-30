@@ -19,7 +19,9 @@ std::string DeviceCapabilities::macosVersion() const {
 }
 
 std::optional<std::string> DeviceCapabilities::validationError() const {
-    if (!meetsMinimumMacos()) return "macos_26_4_required";
+    if (!meetsMinimumMacos())
+        return "macos_" + std::to_string(kMinimumMacosMajor) + "_" +
+               std::to_string(kMinimumMacosMinor) + "_required";
     if (!physicalMemoryBytes) return "physical_memory_unavailable";
     if (!recommendedMaxWorkingSetBytes) {
         return "recommended_working_set_unavailable";

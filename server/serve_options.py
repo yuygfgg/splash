@@ -170,10 +170,13 @@ def parse_sparse_kv_memory(value):
     return _size(value, "use auto, or a size such as 1200M", {"AUTO": None})
 
 
-def parse_cache_dir(value):
-    if not value.strip():
-        raise argparse.ArgumentTypeError("must name a directory")
-    return Path(os.path.expanduser(value)).absolute()
+def _local_path(kind):
+    def parse(value):
+        if not value.strip():
+            raise argparse.ArgumentTypeError(f"must name {kind}")
+        return Path(os.path.expanduser(value)).absolute()
+
+    return parse
 
 
 LOOP_ADAPTER_FILES = ("loop_adapter_mlx.json", "loop_adapter_mlx.safetensors")
@@ -200,12 +203,6 @@ def parse_loop_adapter(value):
         "must name a folder holding loop_adapter_mlx.json, or one of a Hub "
         "repository as OWNER/REPO:FOLDER"
     )
-
-
-def parse_chat_template_file(value):
-    if not value.strip():
-        raise argparse.ArgumentTypeError("must name a Jinja chat template file")
-    return Path(os.path.expanduser(value)).absolute()
 
 
 def parse_request_size(value):
@@ -718,6 +715,20 @@ SERVE_OPTIONS = (
         needs="experts",
     ),
     ServeOption(
+        "--expert-predictor",
+        "memory",
+        dict(
+            type=_local_path("a .q4pred file"),
+            default=None,
+            metavar="FILE",
+            help="use a local Q4PR0002 .q4pred file to prefetch streamed experts "
+            "during single-request Qwen4-35B-A3B decode on M1 and M2",
+        ),
+        engine=EngineArgument("--expert-predictor"),
+        needs="expert_predictor",
+        apple7_or_8_only=True,
+    ),
+    ServeOption(
         "--expert-file-cache",
         "memory",
         dict(
@@ -878,7 +889,7 @@ SERVE_OPTIONS = (
         "--cache-dir",
         "cache",
         dict(
-            type=parse_cache_dir,
+            type=_local_path("a directory"),
             default=None,
             metavar="DIRECTORY",
             help="where --persistent-cache keeps its files; needs "
@@ -1005,7 +1016,7 @@ SERVE_OPTIONS = (
         "--chat-template-file",
         "api",
         dict(
-            type=parse_chat_template_file,
+            type=_local_path("a Jinja chat template file"),
             default=None,
             metavar="FILE",
             help="a Jinja chat template to render every request with, in place "

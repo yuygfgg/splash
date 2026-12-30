@@ -366,8 +366,8 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     /// with; nil for a family not known, whose models take int8 and bf16.
     var kvFormats: [String]?
 
-    // Offer the Loop download and file caches only after identifying a compatible family.
-    static let unknown = ModelFamily(unusable: ["--loop-adapter", "--expert-file-cache", "--ple-file-cache"])
+    // Offer model-specific files and caches only for a compatible family.
+    static let unknown = ModelFamily(unusable: ["--loop-adapter", "--expert-predictor", "--expert-file-cache", "--ple-file-cache"])
 
     enum CodingKeys: String, CodingKey {
         case formerDrafts = "former_drafts", towerSources = "tower_sources"
@@ -444,7 +444,7 @@ extension LaunchOption {
     }()
 
     static func options(apple7Or8: Bool) -> [LaunchOption] {
-        let portOptions: Set<String> = ["--ane-ffn-share", "--ane-ffn-minimum-rows", "--prefill-mode",
+        let portOptions: Set<String> = ["--expert-predictor", "--ane-ffn-share", "--ane-ffn-minimum-rows", "--prefill-mode",
                                         "--prefill-bound-ms", "--prefill-bound-scope", "--contended-prefill-rows"]
         return launchOptions.filter { apple7Or8 || !portOptions.contains($0.flag) }
     }
@@ -526,6 +526,14 @@ extension LaunchOption {
             help: "Caching expert weights during generation can speed up repeated SSD reads. \(fileCacheMemory)",
             section: .memory, kind: .choice(standard: "Off", choices: [("on", "On")], custom: nil),
             requires: [Requirement("Choose Auto or a size for “Expert cache”.") { $0["--expert-memory"] != "off" }]),
+        LaunchOption(
+            flag: "--expert-predictor", title: "Expert predictor",
+            help: "Enter the path to a local .q4pred file. AMX predicts which experts to read from the SSD during single-request generation.",
+            section: .memory,
+            kind: .text(Value(prompt: "None", message: "Use an absolute path or a path under ~/.",
+                              parse: { $0.hasPrefix("/") || $0.hasPrefix("~/") ? $0 : nil }), list: false),
+            requires: [Requirement("Choose Auto or a size for “Expert cache”.") { $0["--expert-memory"] != "off" },
+                       Requirement("Turn off the loop adapter.") { $0["--loop-adapter"] == nil }]),
         LaunchOption(
             flag: "--ple-memory", title: "PLE table",
             help: "Memory for the per-layer n-gram embedding table of Qwen3.8-Flash-Next and Qwen4-35B-A3B; the rest is read from the SSD. All loads the whole table: 11.5 GB for Qwen4-35B-A3B's 4-bit GGUF, 28.8 GB for Flash-Next's.",
