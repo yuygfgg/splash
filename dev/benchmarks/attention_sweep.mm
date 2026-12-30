@@ -399,7 +399,8 @@ metal::CommandGraph caseGraph(const AttentionFixture &fixture, const QsaBlocks &
                                       std::span(plan.histories).first(plan.lanes),
                                       {ops::laneTable({indexer->tables}), 0},
                                       kQsaTopBlocks,
-                                      qsa.words};
+                                      qsa.words,
+                                      plans.attentionTile()};
       BlockIndexer::addTreeProjectPool(graph, indexer->query, indexer->key, {indexer->norm, true}, indexer->ropeCos,
                                        indexer->ropeSin, indexer->queries,
                                        {indexer->records, indexer->counts, indexer->laneRecords, indexer->keys,
@@ -413,7 +414,7 @@ metal::CommandGraph caseGraph(const AttentionFixture &fixture, const QsaBlocks &
                                indexer->ropeSin, indexer->queries, indexer->keys, fixture.rows().layout,
                                {plan.lanes, plan.lanes * plan.rows, plan.rows});
       const ops::IndexerSequence sequence{plan.rows, plan.histories[0], indexer->tables[0], 0,
-                                          kQsaTopBlocks, qsa.words};
+                                          kQsaTopBlocks, qsa.words, plans.attentionTile()};
       BlockIndexer::addPool(graph, {indexer->records, indexer->counts[0], indexer->keys, indexer->pending[0]},
                             {indexer->norm, true}, indexer->inverseFrequencies, 1.0F, sequence,
                             plans.calibration().simdgroupMma);

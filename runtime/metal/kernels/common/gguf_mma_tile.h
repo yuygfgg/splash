@@ -362,6 +362,20 @@ inline void prefill_store(thread float2 (&acc)[FN][kPrefillSimdgroupRows / 8], s
   });
 }
 
+struct WeightRow {
+  uint tile;
+  uint row;
+};
+
+// A contiguous run starts at origin and stays in one weight tile. Split the uniform
+// origin before adding the lane offset to keep the tile index uniform as well.
+inline WeightRow weight_row(uint origin, uint offset) {
+  return {origin / QUANT_TILE_ROWS, origin % QUANT_TILE_ROWS + offset};
+}
+
+// Each staging lane loads one weight row. Ordinary tiles use consecutive rows. A fused stream
+// mix takes eight rows from each stream so that a lane can combine its own four fragments.
+//
 // prefill_accumulate's K loop. With Live, a simdgroup reads its live rows alone (load_live_inputs, which at 32 live
 // rows reads them as load_inputs: one load path in the loop, whose registers a second one raised); without it every
 // simdgroup reads 32 rows whole, a half short of 32 from its shift back (prefill_half), which only a tile whose chunk
@@ -374,7 +388,7 @@ inline void prefill_store(thread float2 (&acc)[FN][kPrefillSimdgroupRows / 8], s
 // loop took 4 registers more (accumulators renamed across the MMAs), past an occupancy step.
 template <class F, bool Live>
 inline bool prefill_accumulate_rows(device const bfloat *x, device uchar *w0, device uchar *w1, device uchar *meta,
-                                    uint input_size, uint origin, uint rows, uint step_begin, uint step_end,
+                                    uint input_size, WeightRow weight, uint rows, uint step_begin, uint step_end,
                                     threadgroup half *stage, threadgroup half2 *tl, uint lane, uint simd_group,
                                     thread float2 (&acc)[FN][kPrefillSimdgroupRows / 8]) {
   constexpr uint FM = kPrefillSimdgroupRows / 8;
@@ -388,7 +402,7 @@ inline bool prefill_accumulate_rows(device const bfloat *x, device uchar *w0, de
   zero(acc);
   if (step_begin >= step_end) return owns;
   const uint groups = input_size / 32, units = groups / F::MetaGroups;
-  const uint plane_tile = origin / QUANT_TILE_ROWS, plane_row = origin % QUANT_TILE_ROWS + column;
+  const uint plane_tile = weight.tile, plane_row = weight.row;
   constexpr bool Indexed = F::MetaGroups > 1;
   uint o = (plane_tile * groups + step_begin) * QUANT_TILE_ROWS + plane_row;
   device uchar *c0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
@@ -449,13 +463,13 @@ inline bool prefill_accumulate_rows(device const bfloat *x, device uchar *w0, de
 // Q4_0's 2048-row prefill 3.7% on an M2 Max).
 template <class F>
 inline bool prefill_accumulate(device const bfloat *x, device uchar *w0, device uchar *w1, device uchar *meta,
-                               uint input_size, uint origin, uint rows, uint step_begin, uint step_end,
+                               uint input_size, WeightRow weight, uint rows, uint step_begin, uint step_end,
                                threadgroup half *stage, threadgroup half2 *tl, uint lane, uint simd_group,
                                thread float2 (&acc)[FN][kPrefillSimdgroupRows / 8]) {
   if (rows > kPrefillSimdgroupRows)
-    return prefill_accumulate_rows<F, false>(x, w0, w1, meta, input_size, origin, rows, step_begin, step_end, stage,
+    return prefill_accumulate_rows<F, false>(x, w0, w1, meta, input_size, weight, rows, step_begin, step_end, stage,
                                              tl, lane, simd_group, acc);
-  return prefill_accumulate_rows<F, true>(x, w0, w1, meta, input_size, origin, rows, step_begin, step_end, stage, tl,
+  return prefill_accumulate_rows<F, true>(x, w0, w1, meta, input_size, weight, rows, step_begin, step_end, stage, tl,
                                           lane, simd_group, acc);
 }
 
@@ -469,8 +483,9 @@ inline void prefill_tile(device const bfloat *x, device uchar *w0, device uchar 
                          uint lane, uint simd_group, Store store) {
   constexpr uint FM = kPrefillSimdgroupRows / 8;
   float2 acc[FN][FM];
-  if (!prefill_accumulate<F>(x, w0, w1, meta, input_size, origin, rows, 0, input_size / kStep, stage, tl, lane,
-                             simd_group, acc))
+  const WeightRow weight = weight_row(origin, (simd_group * 32 + lane) % GGUF_TILE_COLUMNS);
+  if (!prefill_accumulate<F>(x, w0, w1, meta, input_size, weight, rows, 0, input_size / kStep, stage, tl,
+                             lane, simd_group, acc))
     return;
   const uint half_n = simd_group & 1, half_m = simd_group >> 1;
   prefill_store(acc, sgmatrix::lane_map(lane), prefill_half(rows, half_m), [&](uint row, uint col, float v) {
@@ -490,8 +505,9 @@ inline void prefill_tile_split(device const bfloat *x, device uchar *w0, device 
   constexpr uint FM = kPrefillSimdgroupRows / 8;
   const uint groups = input_size / kStep, per = groups / splits;
   float2 acc[FN][FM];
-  const bool owns = prefill_accumulate<F>(x, w0, w1, meta, input_size, origin, rows, split * per, (split + 1) * per,
-                                          stage, tl, lane, simd_group, acc);
+  const WeightRow weight = weight_row(origin, (simd_group * 32 + lane) % GGUF_TILE_COLUMNS);
+  const bool owns = prefill_accumulate<F>(x, w0, w1, meta, input_size, weight, rows, split * per,
+                                          (split + 1) * per, stage, tl, lane, simd_group, acc);
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
   const uint half_n = simd_group & 1, half_m = simd_group >> 1, thread_index = simd_group * 32 + lane;
   const PrefillHalf h = prefill_half(rows, half_m);

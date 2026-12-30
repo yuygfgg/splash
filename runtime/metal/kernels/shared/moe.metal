@@ -182,8 +182,23 @@ inline bool moe_unverified_route(device const SplashLaneRows *lane_rows, constan
   return route / (params.top_k + Shared) >= last.first + last.rows;
 }
 
-// Sorts a command's routes by expert into tiles of at most tile_rows: resident experts, then the shared slices, then
-// experts marked MOE_SLOT_ABSENT. One threadgroup, whose first threads take an expert slot each.
+// Give each expert all its panels or none. Rank by live rows per panel so that padding costs
+// as little ANE time as possible. Equal densities use expert order, independent of route order.
+inline uint moe_ane_panels(uint rows) { return (rows + MOE_ANE_ROWS - 1) / MOE_ANE_ROWS; }
+
+inline uint moe_ane_first_panel(threadgroup const uint *counts, uint experts, uint expert, uint rows) {
+  if (!rows) return MOE_ANE_ROUTED_PANELS;
+  const uint panels = moe_ane_panels(rows);
+  uint first = 0;
+  for (uint e = 0; e < experts; ++e) {
+    const uint other = counts[e], span = moe_ane_panels(other);
+    if (other * panels > rows * span || (other * panels == rows * span && e < expert)) first += span;
+  }
+  return first + panels <= MOE_ANE_ROUTED_PANELS ? first : MOE_ANE_ROUTED_PANELS;
+}
+
+// Sort the routes into GPU experts, shared slices, then the other experts. The last range
+// waits for a load in a streamed pass or runs on the ANE when all slots are ready.
 template <uint Slots, uint Shared, bool Verified>
 inline void moe_group_routes_phase(
     device const uint *selected, device MoeTileDescriptor *tiles, device MoeTileCount *tile_count,
@@ -218,9 +233,20 @@ inline void moe_group_routes_phase(
 
   const uint count = slot_thread ? atomic_load_explicit(&counts[thread_index], memory_order_relaxed) : 0;
   const uint expert_tiles = (count + params.tile_rows - 1) / params.tile_rows;
-  const bool absent = slot_thread && first_rows[thread_index];
-  // Tiles and rows of the experts before this one: (x, z) resident, (y, w) absent.
-  const uint4 own = absent ? uint4(0, expert_tiles, 0, count) : uint4(expert_tiles, 0, count, 0);
+  const bool ane = params.shared_apart == MOE_ANE_EXPERTS;
+  device auto *panels = reinterpret_cast<device MoeTileDescriptor *>(expert_slots);
+  uint panel = MOE_ANE_ROUTED_PANELS;
+  if (ane) {
+    // The slot copy is only needed for a streamed pass. Reuse it for the panel descriptors.
+    if (thread_index < MOE_ANE_ROUTED_PANELS) panels[thread_index] = {0, 0, 0};
+    if (slot_thread) first_rows[thread_index] = count;
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    panel = moe_ane_first_panel(first_rows, params.experts, thread_index, count);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const bool apart = ane ? panel < MOE_ANE_ROUTED_PANELS : slot_thread && first_rows[thread_index];
+  // Tiles and rows before this expert in the first (x, z) and last (y, w) ranges.
+  const uint4 own = apart ? uint4(0, expert_tiles, 0, count) : uint4(expert_tiles, 0, count, 0);
   uint4 prefix = simd_prefix_exclusive_sum(own);
   if (simd_lane == 31 && slot_thread)
     simd_totals[simd_group] = prefix + own;
@@ -235,8 +261,16 @@ inline void moe_group_routes_phase(
       (params.rows + params.tile_rows - 1) / params.tile_rows;
   const uint resident = total.x + Shared * shared_tiles;
   const uint shared_first_row = total.z;
-  const uint tile_offset = absent ? resident + prefix.y : prefix.x;
-  const uint first_row = absent ? shared_first_row + Shared * params.rows + prefix.w : prefix.z;
+  const uint tile_offset = apart ? resident + prefix.y : prefix.x;
+  const uint first_row = apart ? shared_first_row + Shared * params.rows + prefix.w : prefix.z;
+  if (ane) {
+    if (thread_index < MOE_ANE_SHARED_PANELS)
+      panels[MOE_ANE_ROUTED_PANELS + thread_index] = {
+          params.experts, MOE_ANE_ROWS, shared_first_row + thread_index * MOE_ANE_ROWS};
+    if (apart)
+      for (uint start = 0; start < count; start += MOE_ANE_ROWS)
+        panels[panel++] = {thread_index, min(MOE_ANE_ROWS, count - start), first_row + start};
+  }
   if (slot_thread)
     first_rows[thread_index] = first_row;
   for (uint tile = 0; tile < expert_tiles; ++tile) {
@@ -274,14 +308,17 @@ inline void moe_group_routes_phase(
       route_rows[route] = grouped;
     }
   }
-  const uint live = resident + total.y, apart = params.shared_apart ? Shared * shared_tiles : 0;
+  const uint live = resident + total.y;
   if (thread_index == 0) {
-    const uint gate_tiles = params.shared_apart == MOE_SHARED_BOTH_APART ? live - apart : live;
-    *tile_count = MoeTileCount{live, resident,
-                               {params.gate_up_columns, gate_tiles, 1}, {params.down_columns, live - apart, 1},
-                               {params.gate_up_columns, resident, 1}, {params.down_columns, resident - apart, 1},
-                               {params.gate_up_columns, total.y, 1},
-                               {params.down_columns, total.y, 1},
+    const uint skip = params.shared_apart ? Shared * shared_tiles : 0;
+    const uint present = ane ? live : resident;
+    const uint loaded = live - present;
+    *tile_count = MoeTileCount{live, present,
+                               {params.gate_up_columns, ane ? total.x : live, 1},
+                               {params.down_columns, ane ? total.x : live - skip, 1},
+                               {params.gate_up_columns, present, 1}, {params.down_columns, resident - skip, 1},
+                               {params.gate_up_columns, loaded, 1},
+                               {params.down_columns, loaded, 1},
                                {live * (params.gate_up_columns + params.down_columns), 1, 1}};
   }
   if (params.chained) {

@@ -199,12 +199,15 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
                 params, {shape.keyHeads, blocks, 1}, {shape.headDimension, 1, 1});
       const uint32_t simdgroupRows =
           plan.accelerators ? SPLASH_GDN_BLOCK_SCAN_STATE_ROWS : SPLASH_GDN_BLOCK_SCAN_ALU_STATE_ROWS;
-      const uint32_t groupRows = plan.halves ? kBlockStateRows / 2 : kBlockStateRows;
+      // The ordered ALU scan keeps a full head dimension in registers. Two simdgroups per
+      // threadgroup give the scheduler more independent groups while the state is live.
+      const uint32_t stateRows = plan.ordered ? 2 * simdgroupRows : kBlockStateRows;
+      const uint32_t groupRows = plan.halves ? stateRows / 2 : stateRows;
       graph.add(scanBlocks,
                 {packed, buffers.convolutionWeights, convolution, keys, solutions, recurrent, recurrentOut,
                  recurrentRows},
                 params, {uint64_t{shape.valueHeads} * shape.headDimension / groupRows, 1, 1},
-                {32 * kBlockStateRows / simdgroupRows, 1, 1});
+                {32 * stateRows / simdgroupRows, 1, 1});
     } else {
       const metal::MetalBuffer keyRows = rows(buffers.keyRows, 2 * keyWidth, 2 * keyWidth, 2);
       const metal::MetalBuffer keys = backend.view(keyRows, 0, uint64_t{count} * keyWidth * 2);

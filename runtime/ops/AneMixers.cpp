@@ -7,6 +7,7 @@
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <map>
@@ -21,6 +22,16 @@ constexpr uint32_t kWidth = ANE_MIXER_WIDTH, kRows = SPLASH_PREFILL_TOKEN_BUDGET
 constexpr uint32_t kWide = AneMixers::kColumns + AneMixers::kGate;
 constexpr uint32_t kHidden = 2 * kWidth;
 constexpr uint32_t kIntermediate = 512;
+constexpr uint32_t kPanels = MOE_ANE_PANELS, kPanelRows = MOE_ANE_ROWS;
+// The gate/up projection needs the most input and weight space. The down projection writes the most output.
+constexpr uint32_t inputRows(bool experts) {
+  return experts ? std::max(kHidden, kPanels * kWidth * kPanelRows / kRows) : kHidden;
+}
+constexpr uint32_t weightRows(bool experts) {
+  return experts ? std::max(kWide, kPanels * 2 * kIntermediate) : kWide;
+}
+static_assert(kWide * kRows >= kPanels * kHidden * kPanelRows, "the output surface holds the down projection");
+static_assert(kPanelRows == AneMixers::kMinimumRows && kPanels * kPanelRows % kRows == 0);
 constexpr uint32_t kLeading = AneMixers::kChannels - AneMixers::kColumns;
 constexpr uint32_t kWeightBytes = kLeading * kHidden * sizeof(float);
 constexpr uint32_t kInputBytes = kRows * kHidden * sizeof(float);
@@ -46,20 +57,25 @@ bool takesColumns(const QuantizedSegment &s, uint32_t columns) {
          s.codes == QuantizedSegment::Codes::Whole;
 }
 
-std::string functionName(uint32_t rows, uint32_t columns, uint32_t width) {
-  return "mixer" + std::to_string(rows) + "_" + std::to_string(columns) + "_" + std::to_string(width);
+std::string functionName(uint32_t rows, uint32_t columns, uint32_t width, uint32_t batches) {
+  return "mixer" + std::to_string(rows) + "_" + std::to_string(columns) + "_" + std::to_string(width) + "_" +
+         std::to_string(batches);
 }
 
 // Two matmuls split the reduction dimension. All functions use the same surface strides.
 std::string function(const std::map<std::string, Surface> &inputs, const Surface &output, uint32_t rows,
-                     uint32_t columns, uint32_t width) {
-  const auto tensor = [](uint32_t height, uint32_t width) {
-    return "tensor<fp16, [1, 1, " + std::to_string(height) + ", " + std::to_string(width) + "]>";
+                     uint32_t columns, uint32_t width, uint32_t batches) {
+  const auto layout = [batches](const Surface &s, uint32_t h, uint32_t w) {
+    return batches == 1 ? s : s.packed(batches * h, w);
+  };
+  const auto tensor = [batches](uint32_t height, uint32_t width) {
+    return "tensor<fp16, [1, " + std::to_string(batches) + ", " + std::to_string(height) + ", " +
+           std::to_string(width) + "]>";
   };
   std::string args, body;
   const auto input = [&](const std::string &name, uint32_t h, uint32_t w) {
     if (!args.empty()) args += ", ";
-    args += inputs.at(name).bufferType(h, w) + " " + name;
+    args += layout(inputs.at(name), h, w).bufferType(h, w, batches) + " " + name;
     body += "        " + tensor(h, w) + " " + name + "_t = tensor_buffer_to_tensor<ios17>(input = " + name + ");\n";
   };
   const std::string type = tensor(columns, rows);
@@ -72,18 +88,19 @@ std::string function(const std::map<std::string, Surface> &inputs, const Surface
             i + "_t, y = x" + i + "_t);\n";
   }
   body += "        " + type + " sums = add(x = m0, y = m1);\n";
-  body += "        " + output.bufferType(columns, rows) +
+  const Surface result = layout(output, columns, rows);
+  body += "        " + result.bufferType(columns, rows, batches) +
           " y = tensor_to_tensor_buffer<ios17>(input = sums, "
           "interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>(" +
-          output.strides(columns) + "));\n";
-  return "    func " + functionName(rows, columns, width) + "<ios18>(" + args + ") {\n" + body + "    } -> (y);\n";
+          result.strides(columns, batches) + "));\n";
+  return "    func " + functionName(rows, columns, width, batches) + "<ios18>(" + args + ") {\n" + body + "    } -> (y);\n";
 }
 
 } // namespace
 
-uint64_t AneMixers::plannedBytes() noexcept {
-  return kWeightBytes + kInputBytes + kOutputBytes + 2 * Surface::bytes(kHidden, kRows, kHalf) +
-         2 * Surface::bytes(kWide, kWidth, kHalf) + 2 * Surface::bytes(kOutputColumns, kHidden, kHalf) +
+uint64_t AneMixers::plannedBytes(bool expertLora) noexcept {
+  return kWeightBytes + kInputBytes + kOutputBytes + 2 * Surface::bytes(inputRows(expertLora), kRows, kHalf) +
+         2 * Surface::bytes(weightRows(expertLora), kWidth, kHalf) + 2 * Surface::bytes(kOutputColumns, kHidden, kHalf) +
          Surface::bytes(kWide, kRows, kHalf) + alignUp(sizeof(uint32_t));
 }
 
@@ -94,10 +111,12 @@ uint64_t AneMixers::allocatedBytes() const noexcept {
          weights(inputWeights_) + weights(outputWeights_) + status_.allocatedBytes();
 }
 
-AneMixers::AneMixers(metal::MetalBackend &backend, std::function<bool()> interrupted)
-    : backend_(backend), x0_(Surface::create(backend, kHidden, kRows, kHalf)),
-      x1_(Surface::create(backend, kHidden, kRows, kHalf)), y_(Surface::create(backend, kWide, kRows, kHalf)),
-      inputWeights_{Surface::create(backend, kWide, kWidth, kHalf), Surface::create(backend, kWide, kWidth, kHalf), {}},
+AneMixers::AneMixers(metal::MetalBackend &backend, bool expertLora, std::function<bool()> interrupted)
+    : backend_(backend), x0_(Surface::create(backend, inputRows(expertLora), kRows, kHalf)),
+      x1_(Surface::create(backend, inputRows(expertLora), kRows, kHalf)), y_(Surface::create(backend, kWide, kRows, kHalf)),
+      inputWeights_{Surface::create(backend, weightRows(expertLora), kWidth, kHalf),
+                    Surface::create(backend, weightRows(expertLora), kWidth, kHalf),
+                    {}},
       outputWeights_{Surface::create(backend, kOutputColumns, kHidden, kHalf),
                      Surface::create(backend, kOutputColumns, kHidden, kHalf),
                      {}},
@@ -107,25 +126,27 @@ AneMixers::AneMixers(metal::MetalBackend &backend, std::function<bool()> interru
       hostOutput_(backend.allocateBuffer(kOutputBytes, metal::BufferStorage::Shared, "mixer host output")),
       input_{inputWeights_, kWidth, kLeading, kColumns}, gated_{inputWeights_, kWidth, kLeading, kWide},
       output_{outputWeights_, kHidden, kHidden - kOutputColumns, kOutputColumns},
-      sharedGate_{inputWeights_, kWidth, 0, 2 * kIntermediate, kRows},
-      sharedDown_{inputWeights_, kIntermediate / 2, 0, kHidden, kRows}, handoff_(backend, std::chrono::seconds(2)) {
+      expertGate_{inputWeights_, kWidth, 0, 2 * kIntermediate, kPanelRows, kPanels},
+      expertDown_{inputWeights_, kIntermediate / 2, 0, kHidden, kPanelRows, kPanels},
+      handoff_(backend, std::chrono::seconds(2)) {
   *static_cast<uint32_t *>(status_.contents()) = 0;
   const auto inputs = [&](const Weights &w) {
     return std::map<std::string, Surface>{{"w0", w.w0}, {"w1", w.w1}, {"x0", x0_}, {"x1", x1_}};
   };
-  const auto matrices = {&input_, &gated_, &output_, &sharedGate_, &sharedDown_};
+  std::vector<Matmul *> matrices{&input_, &gated_, &output_};
+  if (expertLora) matrices.insert(matrices.end(), {&expertGate_, &expertDown_});
   std::string mil = "program(1.3)\n{\n";
   for (const Matmul *m : matrices) {
     const auto surfaces = inputs(m->weights);
-    for (uint32_t rows = m->minimumRows; rows <= kRows; rows += kStep)
-      mil += function(surfaces, y_, rows, m->columns, m->halfWidth);
+    for (uint32_t rows = kStep; rows <= m->stride; rows += kStep)
+      mil += function(surfaces, y_, rows, m->columns, m->halfWidth, m->batches);
   }
   program_ = std::make_unique<ane::Program>(mil + "}\n", std::span<const uint8_t>{},
                                             ane::Program::Limits{std::chrono::seconds(60), std::move(interrupted)});
   for (Matmul *m : matrices) {
     const auto surfaces = inputs(m->weights);
-    for (uint32_t rows = m->minimumRows; rows <= kRows; rows += kStep) {
-      const uint32_t proc = program_->procedure(functionName(rows, m->columns, m->halfWidth));
+    for (uint32_t rows = kStep; rows <= m->stride; rows += kStep) {
+      const uint32_t proc = program_->procedure(functionName(rows, m->columns, m->halfWidth, m->batches));
       std::vector<Surface> ordered;
       for (const std::string &name : program_->inputs(proc))
         ordered.push_back(surfaces.at(name));
@@ -159,7 +180,7 @@ bool AneMixers::available(size_t jobs) const {
 }
 
 bool AneMixers::canPrepare(const Projection &p, const LinearPlan &plan) const {
-  return supports(p) && supports(plan) && available(1);
+  return supports(p) && supports(plan) && available(1 + kHostBuffers);
 }
 
 bool AneMixers::canPipeline(const Projection &p, size_t chunks) const {
@@ -171,7 +192,7 @@ bool AneMixers::canPipeline(const Projection &p, size_t chunks) const {
 void AneMixers::stage(metal::CommandGraph &graph, Weights &set, const QuantizedSegment &s, uint32_t first,
                       uint32_t offset) {
   const uint32_t columns = s.outputSize - first;
-  // The kernel writes vectors of four halves. Shared down uses only the first part of each row.
+  // The kernel writes vectors of four halves.
   const auto weights = [&](const Surface &w) { return w.buffer.view(offset * w.strideBytes, columns * w.strideBytes); };
   graph.add("ane_mixer_weights", {s.plane0, s.plane1Slot(), s.meta, weights(set.w0), weights(set.w1)},
             std::array<uint32_t, 2>{first, set.w0.strideBytes / 8u}, {2, columns, 1}, {s.inputSize / 8, 1, 1});
@@ -193,9 +214,8 @@ void AneMixers::prepare(metal::CommandGraph &graph, const metal::MetalBuffer &in
     inputWeights_.source = segments.front().plane0;
   }
   if (gate && (first || &chunks_.back().matrix != &gated_)) stage(graph, inputWeights_, segments[1], 0, kColumns);
-  // The pipeline has independent GPU work while Accelerate computes the first columns.
-  // A single unpacked weight panel serves the whole group.
-  const bool host = groupSize > 1 && rows == kRows;
+  // A prepared projection overlaps the indexer or the other chunks. A synchronous projection has no such work.
+  const bool host = groupSize && rows == kRows;
   if (host && (first || !chunks_.back().host)) {
     const auto &q = segments.front();
     graph.add("mixer_host_weights", {q.plane0, q.plane1Slot(), q.meta, hostWeights_}, {kHidden / 128, kLeading / 8, 1},
@@ -206,14 +226,20 @@ void AneMixers::prepare(metal::CommandGraph &graph, const metal::MetalBuffer &in
   if (first) launch(graph);
 }
 
+void AneMixers::Chunk::bindPanels(metal::CommandGraph &graph) const {
+  if (panels) graph.alsoBind(panels);
+  else graph.alsoBind(MoeTileDescriptor{0, rows, 0});
+}
+
 void AneMixers::launch(metal::CommandGraph &graph) {
   const Chunk &chunk = chunks_.front();
   const Matmul &m = chunk.matrix;
   const uint32_t padded = ((chunk.rows + kStep - 1) / kStep) * kStep;
-  params_ = {chunk.rows, kRows, chunk.output, m.first};
+  params_ = {chunk.rows, m.stride, chunk.output, m.first};
   graph.add("ane_mixer_input", {chunk.input, x0_.buffer, x1_.buffer}, params_,
-            {2 * m.halfWidth / ANE_FFN_TILE, padded / ANE_FFN_TILE, 1}, {ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1});
-  jobs_.push_back({handoff_.next(), handoff_.next(), m.bindings.at((padded - m.minimumRows) / kStep)});
+            {2 * m.halfWidth / ANE_FFN_TILE, padded / ANE_FFN_TILE, m.batches}, {ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1});
+  chunk.bindPanels(graph);
+  jobs_.push_back({handoff_.next(), handoff_.next(), m.bindings.at(padded / kStep - 1)});
   graph.signal(handoff_.event(), jobs_.back().ready);
   if (chunk.host) {
     hostBuffers_ += kHostBuffers;
@@ -240,7 +266,7 @@ AneMixers::Split AneMixers::add(metal::CommandGraph &graph, const metal::MetalBu
     launch(graph);
   } else if (chunks_.empty()) {
     if (!canPrepare(p, plan)) return {};
-    prepare(graph, input, p, w.rows);
+    prepare(graph, input, p, w.rows, 0);
   }
   const Chunk &chunk = chunks_.front();
   if (!chunk.input.sameView(input) || !chunk.matrix.weights.source.sameView(segments.front().plane0) ||
@@ -250,12 +276,15 @@ AneMixers::Split AneMixers::add(metal::CommandGraph &graph, const metal::MetalBu
 }
 
 void AneMixers::join(metal::CommandGraph &graph, const metal::MetalBuffer &output, FloatOutput destination) {
+  const Chunk &chunk = chunks_.front();
   graph.wait(handoff_.event(), jobs_.back().done);
   graph.add(destination == FloatOutput::Float32 ? "ane_mixer_join_f32" : "ane_mixer_join_bf16",
             {y_.buffer, output, status_}, params_,
-            {chunks_.front().matrix.columns / ANE_FFN_TILE, (params_.rows + ANE_FFN_TILE - 1) / ANE_FFN_TILE, 1},
+            {chunk.matrix.columns / ANE_FFN_TILE, (params_.rows + ANE_FFN_TILE - 1) / ANE_FFN_TILE,
+             chunk.matrix.batches},
             {ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1});
-  if (chunks_.front().host)
+  chunk.bindPanels(graph);
+  if (chunk.host)
     graph.add(destination == FloatOutput::Float32 ? "mixer_host_store_f32" : "mixer_host_store_bf16",
               {hostOutput_, output}, params_.output, {kLeading / 128, kRows / 8, 1}, {32, 8, 1});
   chunks_.pop_front();
@@ -264,25 +293,39 @@ void AneMixers::join(metal::CommandGraph &graph, const metal::MetalBuffer &outpu
 
 bool AneMixers::canShare(const BlockMoeWeights &weights, const MoePlan &plan, size_t runs) const {
   const auto shape = plan.shape();
-  return plan.rows() == kRows && shape.expertLora && weights.lora && shape.sharedSlices == 1 &&
-         shape.hiddenSize == kHidden && shape.expertIntermediateSize == kIntermediate && available(2 * runs) &&
+  return plan.rows() == kRows && shape.expertLora && weights.lora && !expertGate_.bindings.empty() &&
+         shape.sharedSlices == 1 && shape.hiddenSize == kHidden && shape.expertIntermediateSize == kIntermediate && available(2 * runs) &&
          takesColumns(weights.gate.shared, kIntermediate) && takesColumns(weights.up.shared, kIntermediate) &&
          takesColumns(weights.down.shared, kHidden);
 }
 
-void AneMixers::sharedGate(metal::CommandGraph &graph, const metal::MetalBuffer &input,
-                           const BlockMoeWeights &weights) {
+void AneMixers::projectExperts(metal::CommandGraph &graph, const MoeScratch &scratch,
+                                const BlockMoeWeights &weights, const metal::MetalBuffer &slots,
+                                uint32_t experts, ExpertPass pass) {
   inputWeights_.source = {};
-  stage(graph, inputWeights_, weights.gate.shared, 0, 0);
-  stage(graph, inputWeights_, weights.up.shared, 0, kIntermediate);
-  chunks_.push_back({sharedGate_, input, kRows, sharedGate_.columns});
-  launch(graph);
-}
-
-void AneMixers::sharedDown(metal::CommandGraph &graph, const metal::MetalBuffer &input,
-                           const BlockMoeWeights &weights) {
-  stage(graph, inputWeights_, weights.down.shared, 0, 0);
-  chunks_.push_back({sharedDown_, input, kRows, sharedDown_.columns});
+  const auto stage = [&](const BlockExpertProjection &p, uint32_t z) {
+    const auto &w = p.shared;
+    const auto pack = [&](uint32_t first, uint32_t count, uint32_t format) {
+      graph.add("ane_expert_weights",
+                {scratch.expertSlots, slots, weights.expertScales, w.plane0, w.plane1Slot(), w.meta,
+                 inputWeights_.w0.buffer, inputWeights_.w1.buffer},
+                MoeAneWeightParams{weights.chunks.floorSlots(), weights.chunks.chunkSlots(), experts, z, first},
+                {w.inputSize / 128, w.outputSize / 8, count}, {32, 8, 1});
+      graph.specialize({{ANE_FFN_CONSTANT_FORMAT, format}});
+      graph.addresses(weights.chunks.planes());
+    };
+    pack(0, MOE_ANE_ROUTED_PANELS, p.routed.formatId);
+    pack(MOE_ANE_ROUTED_PANELS, MOE_ANE_SHARED_PANELS, w.formatId);
+  };
+  if (pass == ExpertPass::GateUp) {
+    stage(weights.gate, 0);
+    stage(weights.up, 1);
+    chunks_.push_back({expertGate_, scratch.groupedInput, kPanelRows, expertGate_.columns, false, scratch.expertSlots});
+  } else {
+    stage(weights.down, 2);
+    chunks_.push_back({expertDown_, scratch.expertIntermediate, kPanelRows, expertDown_.columns, false,
+                       scratch.expertSlots});
+  }
   launch(graph);
 }
 

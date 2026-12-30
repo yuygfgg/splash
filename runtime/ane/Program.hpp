@@ -27,9 +27,11 @@ struct Surface final {
   [[nodiscard]] static uint64_t bytes(uint32_t rows, uint32_t width, Element element) noexcept;
 
   [[nodiscard]] static const char *milType(Element element) noexcept;
-  // The MIL strides of the leading `rows` rows, and the tensor_buffer type of their leading `width` elements.
-  [[nodiscard]] std::string strides(uint32_t rows) const;
-  [[nodiscard]] std::string bufferType(uint32_t rows, uint32_t width) const;
+  // Reuse this allocation for a matrix with a different row stride.
+  [[nodiscard]] Surface packed(uint32_t rows, uint32_t width) const;
+  // The MIL layout of consecutive matrices with the same row stride.
+  [[nodiscard]] std::string strides(uint32_t rows, uint32_t batches = 1) const;
+  [[nodiscard]] std::string bufferType(uint32_t rows, uint32_t width, uint32_t batches = 1) const;
 
   std::shared_ptr<void> surface;
   metal::MetalBuffer buffer;

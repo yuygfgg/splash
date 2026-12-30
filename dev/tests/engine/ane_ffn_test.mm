@@ -1204,8 +1204,8 @@ void surfacesFit(MetalBackend &backend, const Linear &linear) {
   section("surfaces: Muse Glimmer's program at 19 and 23 of 39 units compiles");
 }
 
-// The first run can see only resident experts. A later run sees all slots and runs the shared expert on the ANE.
-void sharedExpert(MetalBackend &backend) {
+// Compare the streamed GPU passes with one batch after the load. An expert may fill several panels.
+void expertBatch(MetalBackend &backend) {
   using namespace gguf_reference;
   constexpr uint32_t hidden = 2048, intermediate = 512, rows = 2048, experts = 8, rank = MOE_LORA_RANK;
   const MoeShape shape{.hiddenSize = hidden, .experts = experts, .expertsPerToken = 3,
@@ -1239,16 +1239,45 @@ void sharedExpert(MetalBackend &backend) {
   run(backend, gpu);
   const auto reference = buffers.output;
 
-  AneMixers split(backend, {});
+  AneMixers split(backend, true, {});
+  if (alignUp(split.allocatedBytes()) != AneMixers::plannedBytes(true)) fail("expert memory differs from the plan");
   split.begin();
-  if (!split.canShare(weights, plan, 1)) fail("shared expert was not eligible");
-  buffers.aneShared = &split;
+  if (!split.canShare(weights, plan, 1)) fail("expert batch was not eligible");
+  buffers.aneExperts = &split;
   buffers.output = filled(backend, rows * hidden * sizeof(uint16_t), 0);
   CommandGraph graph;
   MoE::addRouting(graph, buffers, weights, plan);
   MoE::addRouted(graph, buffers, weights, plan);
   static_cast<void>(split.commit(graph, {}).wait());
-  if (!split.finish() || split.served().evaluations != 2) fail("shared expert did not run both projections");
+  if (!split.finish() || split.served().evaluations != 2) fail("expert batch did not run both projections");
+
+  const auto &scratch = buffers.scratch;
+  const auto &grid = *contents<MoeTileCount>(scratch.tileCount);
+  const auto *routes = contents<uint32_t>(scratch.groupedRoutes);
+  const auto *selected = contents<uint32_t>(scratch.selectedExperts);
+  const uint32_t gpuTiles = grid.gate_up_grid[1];
+  if (!gpuTiles || gpuTiles != grid.down_grid[1] || grid.resident_gate_up_grid[1] != grid.tiles)
+    fail("base projections and LoRA have the wrong tile ranges");
+  std::vector<uint32_t> visits(rows * shape.routesPerToken());
+  const auto visit = [&](MoeTileDescriptor tile) {
+    if (uint64_t{tile.first_row} + tile.rows > visits.size()) return fail("expert rows outside the batch");
+    for (uint32_t row = tile.first_row; row < tile.first_row + tile.rows; ++row) {
+      if (routes[row] >= visits.size() || selected[routes[row]] != tile.expert) fail("row assigned to another expert");
+      ++visits[row];
+    }
+  };
+  for (uint32_t i = 0; i < gpuTiles; ++i) visit(contents<MoeTileDescriptor>(scratch.tileDescriptors)[i]);
+  const auto *panels = contents<MoeTileDescriptor>(scratch.expertSlots);
+  uint32_t routed = 0;
+  for (uint32_t i = 0; i < MOE_ANE_PANELS; ++i) {
+    const auto panel = panels[i];
+    if (panel.rows > MOE_ANE_ROWS) fail("too many rows in an ANE panel");
+    if (i < MOE_ANE_ROUTED_PANELS) routed += panel.rows;
+    else if (panel.expert != experts || panel.rows != MOE_ANE_ROWS) fail("incomplete shared expert");
+    visit(panel);
+  }
+  if (!routed || !std::ranges::all_of(visits, [](uint32_t count) { return count == 1; }))
+    fail("the GPU tiles and ANE panels must cover each route once");
   double norm = 0, error = 0;
   for (uint32_t i = 0; i < rows * hidden; ++i) {
     const double ref = bf16ToFloat(contents<uint16_t>(reference)[i]);
@@ -1256,15 +1285,16 @@ void sharedExpert(MetalBackend &backend) {
     norm += ref * ref;
     error += delta * delta;
   }
-  std::cout << "  shared expert: " << 100 * std::sqrt(error / norm) << "% RMS from GPU\n";
-  if (!(norm > 0 && std::sqrt(error / norm) <= kChunkRounding)) fail("shared expert disagrees with the GPU");
+  std::cout << "  shared expert and " << routed << " routed rows: " << 100 * std::sqrt(error / norm)
+            << "% RMS from GPU\n";
+  if (!(norm > 0 && std::sqrt(error / norm) <= kChunkRounding)) fail("expert batch disagrees with the GPU");
 }
 
 // Exercise both join destinations, unequal chunks, reuse of the staged weights and the GPU path after a fault.
 void mixers(MetalBackend &backend) {
   using namespace gguf_reference;
   if (!backend.capabilities().isApple7Or8()) return;
-  sharedExpert(backend);
+  expertBatch(backend);
   constexpr uint32_t inputs = 2048, qkv = AneMixers::kChannels, gate = AneMixers::kGate, outputs = qkv + gate;
   const Linear linear(backend.capabilities(), Int8Activations::Off, StepKind::Prefill);
   const auto segment = [&](Fmt f, uint32_t width, uint32_t inputs, uint32_t offset) {
@@ -1285,9 +1315,9 @@ void mixers(MetalBackend &backend) {
   };
   // Two input chunks, two outputs, three adapted inputs and two adapted outputs precede the fault.
   ane::ProgramInstrumentation::arm({.poisonedEvaluation = 10});
-  AneMixers split(backend, {});
+  AneMixers split(backend, false, {});
   // The plan rounds the status buffer to one host page.
-  if (alignUp(split.allocatedBytes()) != AneMixers::plannedBytes()) fail("mixer memory differs from the plan");
+  if (alignUp(split.allocatedBytes()) != AneMixers::plannedBytes(false)) fail("mixer memory differs from the plan");
   const auto check = [&](const Projection &p, std::initializer_list<uint32_t> lengths, bool poisoned = false) {
     const std::span<const uint32_t> sizes(lengths.begin(), lengths.size());
     const bool offloaded = sizes.front() >= AneMixers::kMinimumRows && !split.retired();

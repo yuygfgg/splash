@@ -586,11 +586,12 @@ protected:
       std::vector<ops::MoeLoadPart> parts;
       for (size_t run = 0; ffn && run < runs.size(); ++run) {
         if (joins) runs[run].ffn = steps[run ? ends[run - 1] : 0].ffn;
-        // The first streamed run overlaps the host load. Subsequent runs see all routed slots at once.
+        // One streamed chunk keeps its resident work beside the load. In a group the next block
+        // reads ahead while these chunks run, so the first chunk can wait for all slots too.
         auto *mixers = runs[run].buffers.aneMixers;
-        const bool eligible = mixers && !runs[run].ffn.lanes && (run || !streams) &&
+        const bool eligible = mixers && !runs[run].ffn.lanes && (runs.size() > 1 || !streams) &&
                               mixers->canShare(*ffn, *runs[run].moe, runs.size());
-        runs[run].ffn.aneShared = eligible ? mixers : nullptr;
+        runs[run].ffn.aneExperts = eligible ? mixers : nullptr;
         ops::MoE::addRouting(runs[run].graph, runs[run].ffn, *ffn, *runs[run].moe);
         parts.push_back({&runs[run].ffn, &*runs[run].moe});
       }
@@ -601,13 +602,13 @@ protected:
           ops::MoE::addResident(runs.front().graph, runs.front().ffn, *ffn, *runs.front().moe);
         });
       for (size_t run = 0, at = 0; run < runs.size(); ++run) {
-        if (streams && run && !runs[run].ffn.aneShared)
-          ops::MoE::addResident(runs[run].graph, runs[run].ffn, *ffn, *runs[run].moe);
+        if (streams && run) ops::MoE::addResident(runs[run].graph, runs[run].ffn, *ffn, *runs[run].moe);
         if (ffn) layers.addPrefillExperts(runs[run], index);
         for (const size_t end = joins ? ends[run] : run + 1; !split && at < end; ++at) endLayer(at, index);
       }
       // Leave space for display work between long prefill layers on Apple7/8.
-      if (operators_.calibration().simdgroupMma && index + 1 < range.end) steps.front().graph.split();
+      if (operators_.calibration().simdgroupMma && !steps.front().decode && index + 1 < range.end)
+        steps.front().graph.split();
     }
     for (size_t at = 0; split && at < steps.size(); ++at) endLayer(at, range.end - 1);
     std::vector<metal::MetalBuffer> outputs;

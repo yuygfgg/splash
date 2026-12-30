@@ -341,14 +341,22 @@ uint64_t Surface::bytes(uint32_t rows, uint32_t width, Element element) noexcept
 
 const char *Surface::milType(Element element) noexcept { return element == Element::Int8 ? "int8" : "fp16"; }
 
-std::string Surface::strides(uint32_t rows) const {
-  const uint64_t stride = strideBytes / elementBytes(element), plane = uint64_t{rows} * stride;
-  return "[" + std::to_string(plane) + ", " + std::to_string(plane) + ", " + std::to_string(stride) + ", 1]";
+Surface Surface::packed(uint32_t rows, uint32_t width) const {
+  const uint32_t stride = rowBytes(width, element);
+  if (!rows || !width || uint64_t{stride} * rows > buffer.sizeBytes())
+    throw std::invalid_argument("packed matrix does not fit the ANE surface");
+  return {surface, buffer, element, stride};
 }
 
-std::string Surface::bufferType(uint32_t rows, uint32_t width) const {
-  return std::string("tensor_buffer<") + milType(element) + ", shape=[1, 1, " + std::to_string(rows) + ", " +
-         std::to_string(width) + "], strides=" + strides(rows) + ", interleave_factors=[1, 1, 1, 1]>";
+std::string Surface::strides(uint32_t rows, uint32_t batches) const {
+  const uint64_t stride = strideBytes / elementBytes(element), plane = uint64_t{rows} * stride;
+  return "[" + std::to_string(batches * plane) + ", " + std::to_string(plane) + ", " + std::to_string(stride) + ", 1]";
+}
+
+std::string Surface::bufferType(uint32_t rows, uint32_t width, uint32_t batches) const {
+  return std::string("tensor_buffer<") + milType(element) + ", shape=[1, " + std::to_string(batches) + ", " +
+         std::to_string(rows) + ", " + std::to_string(width) + "], strides=" + strides(rows, batches) +
+         ", interleave_factors=[1, 1, 1, 1]>";
 }
 
 Surface Surface::create(metal::MetalBackend &backend, uint32_t rows, uint32_t width, Element element) {

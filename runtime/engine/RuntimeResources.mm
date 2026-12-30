@@ -487,7 +487,7 @@ protocol::StartFailureKind stageFailureKind(RuntimeResourceStage stage) noexcept
 
 // A mixer split never displaces a requested context or a lane. A refused program leaves the GPU plan intact.
 AneFfnStart startAneMixers(metal::MetalBackend &backend, const EngineMemoryPlan &gpu,
-                           std::optional<EngineMemoryPlan> plan, uint32_t asked,
+                           std::optional<EngineMemoryPlan> plan, uint32_t asked, bool expertLora,
                            const std::function<bool()> &cancelled) {
   using Kind = AneFfnOutcome::Kind;
   const uint32_t context = gpu.maximumContextTokens();
@@ -497,7 +497,7 @@ AneFfnStart startAneMixers(metal::MetalBackend &backend, const EngineMemoryPlan 
     return start;
   }
   try {
-    start.mixers = std::make_unique<ops::AneMixers>(backend, cancelled);
+    start.mixers = std::make_unique<ops::AneMixers>(backend, expertLora, cancelled);
   } catch (const ane::Interrupted &) {
     throw;
   } catch (const std::exception &error) {
@@ -511,7 +511,8 @@ AneFfnStart startAneMixers(metal::MetalBackend &backend, const EngineMemoryPlan 
   logLine("Neural Engine mixer split uses fp16 for ", ops::AneMixers::kColumns,
           " QKV or query channels from ", ops::AneMixers::kMinimumRows,
           " prefill rows. The ANE also takes GDN gates in a pipeline and ", ops::AneMixers::kOutputColumns,
-          " output channels when free. Accelerate computes leading QKV columns in full pipelined chunks.");
+          " output channels when free. Accelerate computes the leading columns of full prepared inputs.",
+          expertLora ? " The GPU and ANE share expert projections before the GPU applies LoRA." : "");
   return start;
 }
 
@@ -921,13 +922,13 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     return EngineMemoryPlanResult{std::nullopt, std::move(status)};
   };
   const auto planMemory = [&](uint64_t aneFfnBytes) { return planWith(inputs, stateStagingBytes, aneFfnBytes); };
-  bool tryMixers = false;
+  uint64_t mixerBytes = 0;
   // Sizes the stores beside `stagingBytes`. A setting that no budget holds is refused at once.
   const auto planStores = [&](uint64_t stagingBytes) {
     StreamedMemoryResult planned = streamedPlan(inputs, stagingBytes, 0);
     // Leave room for the shared surfaces unless doing so would force another store to stream.
-    if (tryMixers && planned.plan) {
-      auto withMixers = streamedPlan(inputs, stagingBytes, ops::AneMixers::plannedBytes());
+    if (mixerBytes && planned.plan) {
+      auto withMixers = streamedPlan(inputs, stagingBytes, mixerBytes);
       if (withMixers.plan && (planned.plan->expertBytes || !withMixers.plan->expertBytes) &&
           (planned.plan->tableBytes || !withMixers.plan->tableBytes))
         planned = std::move(withMixers);
@@ -947,8 +948,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   };
   try {
     files = readModelFiles(*backend, config, readers);
-    tryMixers = config.aneFfn.enabled && !config.aneFfn.given && device.isApple7Or8() &&
-                model::supportsAneMixers(files.target) && !ane::unavailable();
+    if (config.aneFfn.enabled && !config.aneFfn.given && device.isApple7Or8() &&
+        model::supportsAneMixers(files.target) && !ane::unavailable())
+      mixerBytes = ops::AneMixers::plannedBytes(files.geometry.moeExpertLora);
     if (!files.weights.tableRefusal.empty()) {
       if (config.pleMemory.mode == StreamedSetting::Mode::Size)
         throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
@@ -996,9 +998,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       throw planRefusal(planned, config.maximumMemoryBytes, inputs.hardBudgetBytes, files.weights, config.model,
                         config.lanes);
     if (config.lanes > model::ExecutionLimits::defaultLanes)
-      fewerStores =
-          streamedPlan(inputsOf(model::ExecutionLimits::defaultLanes), stateStagingBytes,
-                       tryMixers ? ops::AneMixers::plannedBytes() : 0).plan.value_or(stores);
+      fewerStores = streamedPlan(inputsOf(model::ExecutionLimits::defaultLanes), stateStagingBytes, mixerBytes)
+                        .plan.value_or(stores);
     // Fail before loading what macOS cannot make room for; the guard keeps checking as residency grows.
     admitMetalOperation(weights.targetWeightsBytes + weights.draftWeightsBytes);
   } catch (const RuntimeResourcesError &) {
@@ -1133,9 +1134,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                : RequestedContext{.tokens = config.relaunchContext,
                                                   .relaunch = config.relaunchContext != 0};
     AneFfnStart aneFfn =
-        tryMixers ? startAneMixers(*backend, memoryPlan, planMemory(ops::AneMixers::plannedBytes()).plan, asked,
-                                   config.cancelled)
-                  : startAneFfn(splitModel, config.aneFfn, splitContext, planMemory, config.cancelled);
+        mixerBytes ? startAneMixers(*backend, memoryPlan, planMemory(mixerBytes).plan, asked,
+                                    files.geometry.moeExpertLora, config.cancelled)
+                   : startAneFfn(splitModel, config.aneFfn, splitContext, planMemory, config.cancelled);
     if (aneFfn.plan)
       memoryPlan = std::move(*aneFfn.plan);
     const uint32_t served = asked ? std::min(asked, memoryPlan.maximumContextTokens()) : aneFfn.outcome.context;

@@ -258,7 +258,8 @@ bool matrixTile(const MetalBackend &backend) {
 int bfloat16Weights(MetalBackend &backend) {
   std::mt19937 rng(103);
   int failures = 0;
-  for (const uint32_t K : {512u, 2048u})
+  // Include empty K partitions, a partial 64-input step and an uneven split of full steps.
+  for (const uint32_t K : {64u, 96u, 320u, 512u, 2048u})
     for (const uint32_t N : {16u, 256u}) {
       std::normal_distribution<float> normal(0.0f, 0.05f);
       std::vector<float> values(uint64_t{N} * K);
@@ -270,7 +271,7 @@ int bfloat16Weights(MetalBackend &backend) {
       for (const FloatTile tile : floatTiles(backend)) {
         const bool accelerator = tile == FloatTile::NeuralAccelerator;
         int tileFailures = 0;
-        for (const uint32_t rows : {1u, 7u, 16u, 33u, 263u, 2048u}) {
+        for (const uint32_t rows : {1u, 7u, 16u, 32u, 33u, 263u, 2048u}) {
           if (rows == 2048 && (K != 2048 || N != 256)) continue;
           if (accelerator && (rows < 16 || !matrixTile(backend))) continue;
           const MetalBuffer input = bfloatBuffer(backend, activations(uint64_t{rows} * K, rng), "float-input");
@@ -1563,8 +1564,8 @@ int moe(MetalBackend &backend) {
       Stats stats;
       MoeRun widest;
       uint32_t compared = 0, acrossKinds = 0;
-      // The column tile of the 8-row passes' column formats (moe_mma_column_format: IQ4_NL, and Q4_K, IQ4_XS and Q6_K
-      // beside Q4_0 down, which takes none) is reached by a one- or two-row route; the lanes' passes above check 8+
+      // The column tile of the 8-row passes (moe_mma_column_format; IQ4_NL, and Q4_K, IQ4_XS and Q6_K beside Q4_0
+      // down) is reached by a one- or two-row route; the lanes' passes above check 8+
       // rows. Run those cases at 1 and 2 rows against fp64 and require the column path to run (columnRuns).
       const bool columnCase = formats.find("iq4nl") != std::string::npos || formats.find("q40") != std::string::npos;
       if (kShape.selectionBias && columnCase) failures += columnRuns(backend, b, m, formats, products, stats);

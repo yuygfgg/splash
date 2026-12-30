@@ -147,6 +147,46 @@ inline void gguf_prefill_mma(device bfloat *input, device uchar *w0, device ucha
 QUANT_FORMATS(GGUF_PREFILL_MMA_FORMAT)
 #undef GGUF_PREFILL_MMA_FORMAT
 
+// Each simdgroup computes eight hidden channels from all four streams. Mix the four gate
+// fragments in registers, with the same bf16 rounding as a separate projection and mix.
+template <class F>
+kernel void gguf_prefill_mma_mix(GGUF_PREFILL_MMA_BUFFERS(bfloat), device const bfloat *normalized [[buffer(5)]],
+                                 constant GgufPrefillMmaParams &p [[buffer(6)]], GGUF_PREFILL_MMA_THREAD) {
+  static_assert(FN == HYPER_CONNECTION_MAXIMUM_STREAMS, "one column fragment per stream");
+  GGUF_PREFILL_MMA_TABLES(F);
+  quant_pair_table<F>(tl, simd_group * 32 + simd_lane, kPrefillThreads);
+  constexpr uint FM = kPrefillSimdgroupRows / 8;
+  const uint first = group.x * kPrefillRows, rows = p.rows - first;
+  const uint hidden = p.out_stride / FN, half_m = simd_group >> 1;
+  const uint channel = group.y * (GGUF_TILE_COLUMNS / FN) + (simd_group & 1) * 8;
+  const WeightRow weight = weight_row((simd_lane / 8) * hidden + channel, simd_lane % 8);
+  float2 acc[FN][FM];
+  if (!prefill_accumulate<F>(input + ulong(first) * p.input_size, w0, w1, meta, p.input_size, weight, rows,
+                             0, p.input_size / kStep, stage, tl, simd_lane, simd_group, acc))
+    return;
+  const sgmatrix::Lane l = sgmatrix::lane_map(simd_lane);
+  const PrefillHalf h = prefill_half(rows, half_m);
+  const uint base = first + half_m * kPrefillSimdgroupRows;
+  normalized += ulong(base) * p.out_stride + channel + l.fm;
+  output += ulong(base) * hidden + channel + l.fm;
+#pragma unroll
+  for (uint j = 0; j < FM; ++j)
+#pragma unroll
+    for (uint e = 0; e < 2; ++e) {
+      const uint row = 8 * j + l.fn + e - h.shift;
+      if (row >= h.live) continue;
+      float sum = 0.0f;
+#pragma unroll
+      for (uint i = 0; i < FN; ++i)
+        sum = hyper_mix_accum(sum, float(normalized[row * p.out_stride + i * hidden]), float(bfloat(acc[i][j][e])));
+      output[row * hidden] = hyper_mix_finish(sum);
+    }
+}
+#define GGUF_PREFILL_MMA_MIX(F, f)                                                                                 \
+  template [[host_name("gguf_prefill_mma_" #f "_u")]] kernel decltype(gguf_prefill_mma_mix<F>) gguf_prefill_mma_mix<F>;
+QUANT_FORMATS(GGUF_PREFILL_MMA_MIX)
+#undef GGUF_PREFILL_MMA_MIX
+
 // The residual kernels over a view of the leading inputs of wider weight rows, for the Neural Engine FFN split's down
 // projection, one per format: the planes advance past the groups and meta units the view leaves unread in the rows of
 // the plane tiles before the column tile, as gguf_prefill_*_r_leading_inputs does for the MPP tile.

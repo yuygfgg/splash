@@ -1,5 +1,6 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/hadamard.h"
+#include "metal/kernels/common/moe_expert_slab.h"
 #include "metal/kernels/common/quant_formats.h"
 
 // The GPU side of a dense FFN split with the ANE. Blocks of values are rotated by diag(sign) H v / sqrt(n) first:
@@ -251,55 +252,89 @@ kernel void ane_ffn_join(device bfloat *output [[buffer(0)]],
 }
 
 // A power of two keeps small GGUF weights above the ANE's fp16 subnormal range.
+inline half4 ane_mixer_weight(device uchar *a, device uchar *b, device uchar *c, uint groups, uint row, uint input,
+                              float scale) {
+  float v[4];
+  quant_format_switch(kFormat, [&](auto fmt) {
+    ane_ffn_gguf_values<decltype(fmt)>(v, a, b, c, groups, row, input);
+  });
+  return half4(float4(v[0], v[1], v[2], v[3]) * (scale * ANE_MIXER_WEIGHT_SCALE));
+}
+
 kernel void ane_mixer_weights(device uchar *a [[buffer(0)]], device uchar *b [[buffer(1)]],
                               device uchar *c [[buffer(2)]], device half4 *w0 [[buffer(3)]],
                               device half4 *w1 [[buffer(4)]], constant uint2 &range [[buffer(5)]],
                               uint2 p [[thread_position_in_grid]], uint2 grid [[threads_per_grid]]) {
-  // One thread reads four adjacent weights. Each ANE matmul consumes half of the input channels.
   const uint width = grid.x / 2;
-  quant_format_switch(kFormat, [&](auto fmt) {
-    float v[4];
-    ane_ffn_gguf_values<decltype(fmt)>(v, a, b, c, grid.x / 8, range.x + p.y, p.x * 4);
-    device half4 *weights = p.x < width ? w0 : w1;
-    weights[p.y * range.y + p.x % width] = half4(float4(v[0], v[1], v[2], v[3]) * ANE_MIXER_WEIGHT_SCALE);
-  });
+  device half4 *weights = p.x < width ? w0 : w1;
+  weights[p.y * range.y + p.x % width] = ane_mixer_weight(a, b, c, grid.x / 8, range.x + p.y, p.x * 4, 1.0f);
 }
 
-// Transpose one tile at a time. A short last chunk pads only the rows of the selected function.
+// The gate and up weights of each expert share a matrix. The down weights use the same surfaces after activation.
+kernel void ane_expert_weights(device const MoeTileDescriptor *panels [[buffer(0)]],
+                               device const uint *slots [[buffer(1)]], device const float *scales [[buffer(2)]],
+                               device uchar *a [[buffer(3)]], device uchar *b [[buffer(4)]], device uchar *c [[buffer(5)]],
+                               device half4 *w0 [[buffer(6)]], device half4 *w1 [[buffer(7)]],
+                               constant MoeAneWeightParams &p [[buffer(8)]], constant ulong *chunks [[buffer(9)]],
+                               uint3 pos [[thread_position_in_grid]], uint3 grid [[threads_per_grid]]) {
+  const uint index = p.first_panel + pos.z, z = p.projection, width = grid.x / 2;
+  const uint row = (z == 2 ? index : 2 * index + z) * grid.y + pos.y;
+  device half4 *weights = pos.x < width ? w0 : w1;
+  const MoeTileDescriptor panel = panels[index];
+  half4 value = 0;
+  if (panel.rows) {
+    const auto s = moe_gguf_segment<1>(panel.expert, p.experts, grid.x * 4, grid.y, kFormat, kFormat, slots, chunks,
+                                       p.floor_slots, p.chunk_slots, z, a, b, c);
+    const float scale = moe_expert_scale(scales, panel.expert, p.experts, z);
+    value = ane_mixer_weight(s.w0, s.w1, s.meta, grid.x / 8, pos.y, pos.x * 4, scale);
+  }
+  weights[row * width + pos.x % width] = value;
+}
+
+// Each panel is a range of grouped rows. A dense projection has one panel starting at row zero.
 kernel void ane_mixer_input(device const bfloat *input [[buffer(0)]], device half *x0 [[buffer(1)]],
                             device half *x1 [[buffer(2)]], constant AneMixerParams &p [[buffer(3)]],
-                            uint2 tile [[threadgroup_position_in_grid]], uint2 pos [[thread_position_in_threadgroup]],
-                            uint2 grid [[threadgroups_per_grid]]) {
+                            constant MoeTileDescriptor *panels [[buffer(4)]],
+                            uint3 tile [[threadgroup_position_in_grid]], uint3 pos [[thread_position_in_threadgroup]],
+                            uint3 grid [[threadgroups_per_grid]]) {
   const uint width = grid.x * ANE_FFN_TILE / 2;
+  const MoeTileDescriptor panel = panels[tile.z];
   threadgroup half staged[ANE_FFN_TILE][ANE_FFN_TILE + 1];
   const uint base = tile.x * ANE_FFN_TILE, row = tile.y * ANE_FFN_TILE;
-  for (uint j = pos.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS)
-    staged[j][pos.x] = row + j < p.rows ? half(input[(row + j) * (2 * width) + base + pos.x]) : 0.h;
+  for (uint j = pos.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
+    const uint src = (panel.first_row + row + j) * (2 * width) + base + pos.x;
+    staged[j][pos.x] = row + j < panel.rows ? half(input[src]) : 0.h;
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   device half *dst = base < width ? x0 : x1;
   for (uint j = pos.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS)
-    dst[(base % width + j) * p.stride + row + pos.x] = staged[pos.x][j];
+    dst[(tile.z * width + base % width + j) * p.stride + row + pos.x] = staged[pos.x][j];
 }
 
 template <typename T>
 kernel void ane_mixer_join(device const half *partial [[buffer(0)]], device T *output [[buffer(1)]],
                            device atomic_uint *status [[buffer(2)]], constant AneMixerParams &p [[buffer(3)]],
-                           uint2 tile [[threadgroup_position_in_grid]], uint2 pos [[thread_position_in_threadgroup]]) {
-  threadgroup half staged[ANE_FFN_TILE][ANE_FFN_TILE + 1];
+                           constant MoeTileDescriptor *panels [[buffer(4)]],
+                           uint3 tile [[threadgroup_position_in_grid]], uint3 pos [[thread_position_in_threadgroup]],
+                           uint3 grid [[threadgroups_per_grid]]) {
+  const MoeTileDescriptor panel = panels[tile.z];
   const uint base = tile.x * ANE_FFN_TILE, row = tile.y * ANE_FFN_TILE;
+  if (row >= panel.rows) return;
+  threadgroup half staged[ANE_FFN_TILE][ANE_FFN_TILE + 1];
   bool finite = true;
   for (uint j = pos.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
-    const half value = partial[(base + j) * p.stride + row + pos.x];
-    finite &= row + pos.x >= p.rows || !ane_ffn_not_finite(value);
+    const uint channel = tile.z * grid.x * ANE_FFN_TILE + base + j;
+    const half value = partial[channel * p.stride + row + pos.x];
+    finite &= row + pos.x >= panel.rows || !ane_ffn_not_finite(value);
     staged[j][pos.x] = value;
   }
   if (!finite) atomic_store_explicit(status, 1u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint j = pos.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS)
-    if (row + j < p.rows)
-      output[(row + j) * p.output + p.first + base + pos.x] = T(float(staged[pos.x][j]) / ANE_MIXER_WEIGHT_SCALE);
+  for (uint j = pos.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
+    const uint dst = (panel.first_row + row + j) * p.output + p.first + base + pos.x;
+    if (row + j < panel.rows) output[dst] = T(float(staged[pos.x][j]) / ANE_MIXER_WEIGHT_SCALE);
+  }
 }
-
 template [[host_name("ane_mixer_join_f32")]] kernel decltype(ane_mixer_join<float>) ane_mixer_join<float>;
 template [[host_name("ane_mixer_join_bf16")]] kernel decltype(ane_mixer_join<bfloat>) ane_mixer_join<bfloat>;
 

@@ -34,7 +34,7 @@ kernel void lora_tile_mma(device const float *sums [[buffer(0)]], device const b
   const uint column0 = local * GGUF_STAGED_COLUMNS + l.fm, row0 = tile.y * 32 + l.fn;
   // A decode step often fills only one 8-row fragment. All lanes of the
   // simdgroup take the same path, including those past the last live row.
-  const auto apply = [&](auto blocks) {
+  const auto apply = [&](auto blocks, auto full) {
     constexpr uint kRowBlocks = decltype(blocks)::value;
     float2 acc[kColumnBlocks][kRowBlocks];
 #pragma unroll
@@ -68,15 +68,18 @@ kernel void lora_tile_mma(device const float *sums [[buffer(0)]], device const b
 #pragma unroll
         for (uint e = 0; e < 2; ++e) {
           const uint row = row0 + 8 * j + e, c = column0 + 8 * i;
-          if (row >= p.rows || c >= p.cols[s]) continue;
+          if constexpr (!decltype(full)::value)
+            if (row >= p.rows || c >= p.cols[s]) continue;
           const ulong at = ulong(row) * p.row_stride + column + c;
           y[at] = gguf_epilogue<Ep, Out>(sums[at] + acc[i][j][e], aux, at);
         }
   };
   const uint live = p.rows - tile.y * 32;
-  if (live <= 8) apply(integral_constant<uint, 1>{});
-  else if (live <= 16) apply(integral_constant<uint, 2>{});
-  else apply(integral_constant<uint, 4>{});
+  // Whole tiles issue all stores without a branch per element. Only the last row or column tile can be short.
+  if (live >= 32 && (local + 1) * GGUF_STAGED_COLUMNS <= p.cols[s]) apply(integral_constant<uint, 4>{}, true_type{});
+  else if (live <= 8) apply(integral_constant<uint, 1>{}, false_type{});
+  else if (live <= 16) apply(integral_constant<uint, 2>{}, false_type{});
+  else apply(integral_constant<uint, 4>{}, false_type{});
 }
 template <class Out>
 using LoraTileMmaKernel = void(device const float *, device const bfloat *, device const bfloat *,

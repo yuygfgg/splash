@@ -13,6 +13,7 @@
 namespace splash::ops {
 
 struct BlockMoeWeights;
+struct MoeScratch;
 class MoePlan;
 
 // Split mixer projections by output column. The GPU applies LoRA after all columns arrive.
@@ -23,9 +24,9 @@ public:
   static constexpr uint32_t kGate = 4096, kOutputColumns = 1024;
   static constexpr double kShare = double(kColumns) / kChannels;
 
-  AneMixers(metal::MetalBackend &backend, std::function<bool()> interrupted);
+  AneMixers(metal::MetalBackend &backend, bool expertLora, std::function<bool()> interrupted);
   [[nodiscard]] static bool supports(const Projection &projection);
-  [[nodiscard]] static uint64_t plannedBytes() noexcept;
+  [[nodiscard]] static uint64_t plannedBytes(bool expertLora) noexcept;
   [[nodiscard]] uint64_t allocatedBytes() const noexcept;
 
   bool release();
@@ -58,22 +59,23 @@ public:
   [[nodiscard]] Split add(metal::CommandGraph &graph, const metal::MetalBuffer &input, const Projection &projection,
                           const LinearPlan &plan);
   void join(metal::CommandGraph &graph, const metal::MetalBuffer &output, FloatOutput destination);
-  // The shared expert has one row per token. The other experts still use grouped GPU tiles.
+  // The shared expert and the routed experts that fill the most rows per panel run together.
   [[nodiscard]] bool canShare(const BlockMoeWeights &weights, const MoePlan &plan, size_t runs) const;
-  void sharedGate(metal::CommandGraph &graph, const metal::MetalBuffer &input, const BlockMoeWeights &weights);
-  void sharedDown(metal::CommandGraph &graph, const metal::MetalBuffer &input, const BlockMoeWeights &weights);
+  enum class ExpertPass { GateUp, Down };
+  void projectExperts(metal::CommandGraph &graph, const MoeScratch &scratch, const BlockMoeWeights &weights,
+                      const metal::MetalBuffer &slots, uint32_t experts, ExpertPass pass);
   [[nodiscard]] metal::CommandTicket commit(const metal::CommandGraph &graph, metal::CommandCompletion completion);
   [[nodiscard]] bool finish();
 
 private:
-  // All projections share activation surfaces. The shared expert reuses the input weight surfaces.
+  // The expert batch reuses the mixer's activation and input weight surfaces.
   struct Weights final {
     ane::Surface w0, w1;
     metal::MetalBuffer source;
   };
   struct Matmul final {
     Weights &weights;
-    uint32_t halfWidth, first, columns, minimumRows = kMinimumRows;
+    uint32_t halfWidth, first, columns, stride = SPLASH_PREFILL_TOKEN_BUDGET, batches = 1;
     std::vector<ane::Program::Binding> bindings{};
   };
   struct Chunk final {
@@ -81,6 +83,9 @@ private:
     metal::MetalBuffer input;
     uint32_t rows, output;
     bool host = false;
+    metal::MetalBuffer panels{};
+
+    void bindPanels(metal::CommandGraph &graph) const;
   };
   [[nodiscard]] bool available(size_t jobs) const;
   void launch(metal::CommandGraph &graph);
@@ -96,7 +101,7 @@ private:
   metal::MetalBuffer status_;
   metal::MetalBuffer hostWeights_, hostInput_, hostOutput_;
   std::unique_ptr<ane::Program> program_;
-  Matmul input_, gated_, output_, sharedGate_, sharedDown_;
+  Matmul input_, gated_, output_, expertGate_, expertDown_;
   std::deque<Chunk> chunks_;
   ane::Handoff handoff_;
   std::vector<Job> jobs_;

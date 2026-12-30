@@ -286,7 +286,7 @@ struct MoeScratch final {
   metal::MetalBuffer tileCount;
   metal::MetalBuffer groupedRoutes;
   metal::MetalBuffer routeRows;
-  // uint32 per expert: the grouping's copy of a streamed block's slot table, for the passes beside its load.
+  // The slot table copy during a load, or the panel descriptors for an ANE batch after the load.
   metal::MetalBuffer expertSlots;
   metal::MetalBuffer groupedInput;
   metal::MetalBuffer expertIntermediate;
@@ -397,8 +397,8 @@ struct MoeBuffers final {
   // A decode step's lanes, a SplashLaneRows each; 0 for a prompt chunk, whose every row routes.
   uint32_t lanes = 0;
   metal::MetalBuffer laneRows;
-  // Runs after the load. The ANE takes the shared expert's base projections while the GPU runs all routed experts.
-  AneMixers *aneShared = nullptr;
+  // After the load, split the base projections over the GPU and ANE. The GPU applies both adapters.
+  AneMixers *aneExperts = nullptr;
 };
 
 // What moe_combine reads (kernels/shared/moe.metal).

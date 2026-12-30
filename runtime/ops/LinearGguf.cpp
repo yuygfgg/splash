@@ -770,8 +770,10 @@ void Linear::addGgufPrefillMma(metal::CommandGraph &graph, const LinearBuffers &
   const auto [n, k] = w.matrix;
   const char epilogue = epilogueSuffix(w.epilogue);
   const uint32_t splits = plan.configuration().splits, rowTiles = (w.rows + kMmaPrefillRows - 1) / kMmaPrefillRows;
-  if (w.epilogue == LinearEpilogue::HyperMix || (p.planeInputs() && splits > 1))
-    throw std::invalid_argument("the MMA block prefill tiles run no hyper-connection mix and split no view of inputs");
+  if (w.epilogue == LinearEpilogue::HyperMix && !takesHyperMix(plan, p))
+    throw std::invalid_argument("the MMA hyper-connection mix takes one unsplit segment of whole streams");
+  if (p.planeInputs() && splits > 1)
+    throw std::invalid_argument("the MMA block prefill tiles split no view of inputs");
   if (plan.destination() == FloatOutput::Float32 && p.planeInputs())
     throw std::invalid_argument("an fp32 prefill projection reads its planes' whole rows");
   const auto [partials, counters] = splitScratch(b, splits);
@@ -1086,10 +1088,9 @@ std::optional<LinearPlan> Linear::hyperMixPlan(const Projection &up, uint32_t ro
   const LinearMatrix matrix{up.outputSize, up.inputSize};
   LinearPlan plain = plan(up, rows);
   // Past the decode tiles' rows Apple9 saves more by the mix in the projection's own dispatch than by its row groups.
-  if (rows > kMaximumDecodeTileRows && plain.configuration().tile == LinearTile::GgufStaged)
+  if (!mma() && rows > kMaximumDecodeTileRows && plain.configuration().tile == LinearTile::GgufStaged)
     plain = plan({matrix, rows, LinearEpilogue::None}, {.tile = LinearTile::GgufPrefill}, up.destination);
-  // Apple7/8's MMA prefill tile has no mix.
-  if (!takesHyperMix(plain, up) || (mma() && plain.configuration().tile == LinearTile::GgufPrefill)) return std::nullopt;
+  if (!takesHyperMix(plain, up)) return std::nullopt;
   return plan({matrix, rows, LinearEpilogue::HyperMix}, plain.configuration(), up.destination);
 }
 
@@ -1098,7 +1099,7 @@ bool Linear::takesHyperMix(const LinearPlan &plan, const Projection &p) noexcept
   const LinearTile tile = config.tile;
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
   return (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix || tile == LinearTile::GgufPrefill) &&
-         !config.mmaPrefill && config.splits == 1 && plan.input() == LinearInput::Plain &&
+         config.splits == 1 && plan.input() == LinearInput::Plain &&
          plan.destination() == FloatOutput::BFloat16 && segments.size() == 1 && !segments.front().isFloat() && !p.planeInputs() &&
          p.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS) == 0;
 }

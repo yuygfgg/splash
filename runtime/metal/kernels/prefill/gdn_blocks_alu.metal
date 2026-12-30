@@ -72,6 +72,11 @@ inline void gdn_scan_blocks_alu(GdnConvRows rows, device const bfloat *conv_weig
   float carry = 0.0f;
   for (uint first = 0; first < rows.tokens;
        first += kGdnBlockRows, block += KeyHeads * (SPLASH_GDN_KEY_BLOCK_BYTES / 2), solutions += ValueHeads) {
+    // The convolution does not depend on the state. Start its reads before the state products.
+    float2 values[2];
+#pragma clang loop unroll(full)
+    for (uint n = 0; n < 2; ++n)
+      values[n] = gdn_conv_tokens<2>(rows, weights, channel, first + 8 * n + at.fn);
     // [M | O] = S [K Q]': sums[n] tokens 8 (n % 2) on of M (n < 2) or O.
     float2 sums[4] = {};
     if (Path::kScanOrder) {
@@ -100,7 +105,7 @@ inline void gdn_scan_blocks_alu(GdnConvRows rows, device const bfloat *conv_weig
 #pragma clang loop unroll(full)
     for (uint n = 0; n < 2; ++n) {
       const float2 decay = *reinterpret_cast<device const float2 *>(solutions->decay + 8 * n + at.fn);
-      residual[n] = fma(-decay, sums[n], gdn_conv_tokens<2>(rows, weights, channel, first + 8 * n + at.fn));
+      residual[n] = fma(-decay, sums[n], values[n]);
       outputs[n] = decay * sums[2 + n];
     }
 #pragma clang loop unroll(full)

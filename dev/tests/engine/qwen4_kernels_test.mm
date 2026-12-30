@@ -607,7 +607,7 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
   const ops::Linear prefill(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Prefill);
   const bool matrixRuns = linear.calibration().matmulLanes == ops::MatmulLanes::Quads;
   constexpr uint32_t kMostRows = 2 * ops::kMaximumDecodeTileRows;
-  constexpr std::array<uint32_t, 5> kPrefillRows{65, 128, 129, 200, 333};
+  constexpr std::array<uint32_t, 8> kPrefillRows{33, 63, 64, 65, 128, 129, 200, 333};
   constexpr std::array<uint32_t, 7> kStepRows{65, 96, 129, 160, 192, 333, SPLASH_MAXIMUM_STEP_ROWS};
   constexpr uint32_t kMostPrefillRows = SPLASH_MAXIMUM_STEP_ROWS;
   splash::DeviceCapabilities m4;
@@ -636,8 +636,9 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
   bool ok = true, stepsMix = true;
   uint32_t runs = 0, prefillRuns = 0, stagedSteps = 0;
   for (const model::Qwen4ExpLayout &layout : {model::Qwen4ExpLayout{}, model::kQwen4_35BLayout})
-    for (const uint32_t format : {uint32_t{GGUF_FMT_Q80}, uint32_t{GGUF_FMT_AF4G64}, uint32_t{GGUF_FMT_BF1664}}) {
+    for (const uint32_t format : {GGUF_FMT_Q80, GGUF_FMT_AF4G64, GGUF_FMT_BF1664, GGUF_FMT_Q6K, GGUF_FMT_IQ4XS}) {
       const uint32_t rank = layout.hyperRank, width = layout.streamWidth(), hidden = layout.hiddenSize;
+      if (rank % kQuantFormats[format].block_elements) continue;
       const ops::Projection up = randomProjection(backend, rng, format, width, rank);
       const ops::HyperShape shape{hidden, kStreams, rank};
       const MetalBuffer low = upload(backend, bf16s(randoms(rng, uint64_t{kMostPrefillRows} * rank, 1.0f)));
@@ -654,15 +655,12 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
         if (!prefill.calibration().simdgroupMma)
           cases.emplace_back(rows, ops::LinearConfig{.tile = ops::LinearTile::GgufPrefill});
       }
-      // Apple7/8's steps past the decode tiles run the MMA prefill tile, which has no mix (Linear::hyperMixPlan), so
-      // they mix apart; and their Linear encodes their own plans alone (its staged MMA tile holds one row group), so
-      // Apple9's plans are checked as selected here and run on Apple9 and later.
-      const bool mmaTiles = linear.calibration().simdgroupMma;
+      // Apple7/8 use the MMA mix. Check Apple9's plans here and run them on Apple9.
       for (const ops::Linear *policy : {&linear, &apple9})
         for (const uint32_t rows : kStepRows) {
           const std::vector<ops::LinearConfig> step = planned(*policy, up, rows);
           const ops::LinearConfig own = policy->plan(up, rows).configuration();
-          stepsMix &= step.size() == (mmaTiles && policy == &linear ? 0 : 1);
+          stepsMix &= step.size() == 1;
           stagedSteps += own.tile == ops::LinearTile::GgufStaged;
           // Apple9's fragments round as its matmul2d does, and as no other family's.
           if (policy == &apple9 && backend.capabilities().appleGpuFamily != 9) continue;
@@ -702,11 +700,10 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
       }
     }
   check(stepsMix && stagedSteps, "hyper mix: a decode step of 65 to 512 rows mixes in its up projection's dispatch, "
-                                 "also where Apple9's plain projection stages, and Apple7/8's apart");
-  check(ok && (prefillRuns || prefill.calibration().simdgroupMma), "hyper mix fused into the up projection: rows " +
-                               std::string(exact ? "bit for bit" : "close to (instrumented)") + " the mix apart, " +
-                               std::to_string(runs) + " plans, " + std::to_string(prefillRuns) +
-                               " on the prefill tile");
+                                 "also where Apple9's plain projection stages");
+  check(ok && prefillRuns, "hyper mix fused into the up projection: rows " +
+                              std::string(exact ? "bit for bit" : "close to (instrumented)") + " the mix apart, " +
+                              std::to_string(runs) + " plans, " + std::to_string(prefillRuns) + " on the prefill tile");
 }
 
 // HyperConnection::addCodedMix against the bf16 passes, at the fewest rows it takes and inside a row tile.
